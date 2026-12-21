@@ -60,10 +60,13 @@ evaluator-driven repair, and final-candidate claim verification. See
 
 ## Status
 
-Foundation stage. The repository currently contains the design, the
-configuration and archive core, the novelty filter, and the pilot protocol
-with its success gates ([docs/PILOT.md](docs/PILOT.md)). The latent engine
-itself is built and proven in the pilot before any scale-up claim is made.
+Pilot stage. The repository contains the design, the configuration and
+archive core, the novelty filter, the latent engine
+(`src/avenia_swarm/engine.py`, with its pure-math core unit-tested in
+`latent_math.py`), and the Phase 0 pilot kernel
+(`kaggle/pilot_phase0.py`) implementing the four mechanism gates in
+[docs/PILOT.md](docs/PILOT.md). No scale-up claim is made before those
+gates pass on a real T4 with recorded measurements.
 
 ## Layout
 

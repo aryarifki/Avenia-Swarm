@@ -1,0 +1,272 @@
+"""Latent engine: agents that reason in KV-cache space, summarizer that
+crosses them over.
+
+Torch and Transformers are imported lazily so the pure-Python core
+(config, archive, novelty, latent_math) stays importable and testable
+without a GPU stack. This module runs on the Kaggle T4 backend:
+FP16, SDPA attention, explicit cache control.
+
+Design notes, following SwarmEvolve (arXiv:2611.08483):
+
+- An agent prefills its prompt (problem + focus + one parent program with
+  feedback), then takes ``latent_steps`` steps feeding its own mapped
+  hidden state back as the next input embedding. No text is decoded.
+- The agent's whole KV cache, prompt plus latent positions, is its
+  message. The summarizer's cache is built by concatenating the problem
+  cache, each kept agent's cache (keys relocated by the running offset),
+  then prefilling parent programs and the summarizer instruction on top.
+- Agents run sequentially in the pilot. Batching all agents of a round
+  into one padded forward (the paper runs 450 at once) is a Phase 2
+  optimization, gated on pilot correctness.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from .config import SwarmConfig, SwarmType
+from .latent_math import alignment_matrix
+
+if TYPE_CHECKING:  # pragma: no cover
+    import torch
+
+
+@dataclass
+class AgentResult:
+    mean_hidden: np.ndarray
+    hidden_norms: list[float]
+    cache: list[tuple]  # per layer: (keys, values), each (1, kv_heads, seq, head_dim)
+    prompt_tokens: int
+    seconds: float
+
+
+@dataclass
+class SummarizerResult:
+    text: str
+    new_tokens: int
+    cache_tokens: int
+    seconds: float
+
+
+@dataclass
+class LatentEngine:
+    config: SwarmConfig
+    model: object = field(repr=False)
+    tokenizer: object = field(repr=False)
+    device: str = "cuda"
+    _wa: object = field(default=None, repr=False)
+    _gamma: float = 0.0
+
+    @classmethod
+    def load(cls, config: SwarmConfig, device: str = "cuda") -> "LatentEngine":
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(config.model.name)
+        model = AutoModelForCausalLM.from_pretrained(
+            config.model.name,
+            dtype=torch.float16,
+            attn_implementation="sdpa",
+        ).to(device)
+        model.eval()
+        engine = cls(config=config, model=model, tokenizer=tokenizer, device=device)
+        engine._fit_alignment()
+        return engine
+
+    # -- alignment -----------------------------------------------------
+
+    def _fit_alignment(self) -> None:
+        import torch
+
+        embed = self.model.get_input_embeddings().weight.detach()
+        lm_head = self.model.get_output_embeddings().weight.detach()
+        wa, gamma = alignment_matrix(
+            embed.float().cpu().numpy(),
+            lm_head.float().cpu().numpy(),
+        )
+        self._wa = torch.from_numpy(wa).to(self.device, dtype=torch.float16)
+        self._gamma = gamma
+
+    # -- cache helpers -------------------------------------------------
+
+    @property
+    def rope_theta(self) -> float:
+        cfg = self.model.config
+        return float(getattr(cfg, "rope_theta", 10000.0))
+
+    def _cache_to_layers(self, cache) -> list[tuple]:
+        layers = []
+        for layer in range(self.config.model.layers):
+            if hasattr(cache, "key_cache"):  # transformers DynamicCache
+                layers.append((cache.key_cache[layer], cache.value_cache[layer]))
+            else:  # legacy tuple of (keys, values)
+                layers.append((cache[layer][0], cache[layer][1]))
+        return [(k.detach(), v.detach()) for k, v in layers]
+
+    def _layers_to_cache(self, layers: list[tuple]):
+        from transformers import DynamicCache
+
+        cache = DynamicCache()
+        for idx, (keys, values) in enumerate(layers):
+            cache.update(keys, values, idx)
+        return cache
+
+    def _relocate(self, keys, delta: int):
+        """Rotate cached keys by delta positions (torch twin of
+        latent_math.relocate_keys, whose identity is unit-tested)."""
+        import torch
+
+        if delta == 0:
+            return keys
+        head_dim = keys.shape[-1]
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (torch.arange(0, head_dim, 2, device=keys.device, dtype=torch.float32) / head_dim)
+        )
+        angles = delta * inv_freq
+        emb = torch.cat([angles, angles], dim=-1)
+        cos = emb.cos().to(keys.dtype)
+        sin = emb.sin().to(keys.dtype)
+        half = head_dim // 2
+        rotated_half = torch.cat([-keys[..., half:], keys[..., :half]], dim=-1)
+        return keys * cos + rotated_half * sin
+
+    # -- agent ---------------------------------------------------------
+
+    def run_agent(self, prompt: str, latent_steps: int | None = None) -> AgentResult:
+        import torch
+
+        steps = self.config.latent_steps if latent_steps is None else latent_steps
+        started = time.perf_counter()
+        ids = self.tokenizer(prompt, return_tensors="pt").input_ids.to(self.device)
+        with torch.no_grad():
+            out = self.model.model(input_ids=ids, use_cache=True)
+            cache = out.past_key_values
+            hidden = out.last_hidden_state[0, -1]
+            hidden_sum = torch.zeros_like(hidden, dtype=torch.float32)
+            norms: list[float] = []
+            position = ids.shape[1]
+            for _ in range(steps):
+                mapped = self._wa @ hidden
+                norm = mapped.float().norm()
+                if not torch.isfinite(norm) or norm == 0:
+                    raise ValueError("latent hidden state collapsed or diverged")
+                next_emb = (self._gamma * mapped / norm.to(mapped.dtype)).view(1, 1, -1)
+                out = self.model.model(
+                    inputs_embeds=next_emb,
+                    past_key_values=cache,
+                    position_ids=torch.tensor([[position]], device=self.device),
+                    use_cache=True,
+                )
+                cache = out.past_key_values
+                hidden = out.last_hidden_state[0, -1]
+                hidden_sum += hidden.float()
+                norms.append(float(hidden.float().norm()))
+                position += 1
+        return AgentResult(
+            mean_hidden=(hidden_sum / max(steps, 1)).cpu().numpy(),
+            hidden_norms=norms,
+            cache=self._cache_to_layers(cache),
+            prompt_tokens=int(ids.shape[1]),
+            seconds=time.perf_counter() - started,
+        )
+
+    # -- summarizer ----------------------------------------------------
+
+    def run_summarizer(
+        self,
+        problem: str,
+        agents: list[AgentResult],
+        tail_prompt: str,
+        swarm_type: SwarmType,
+        max_new_tokens: int | None = None,
+        seed: int = 0,
+    ) -> SummarizerResult:
+        """Concatenate problem cache + relocated agent caches, prefill the
+        tail (parent programs + instruction), then decode one program."""
+        import torch
+
+        started = time.perf_counter()
+        max_new = max_new_tokens or self.config.summarizer_max_new_tokens
+        with torch.no_grad():
+            problem_ids = self.tokenizer(problem, return_tensors="pt").input_ids.to(self.device)
+            out = self.model.model(input_ids=problem_ids, use_cache=True)
+            layers = self._cache_to_layers(out.past_key_values)
+            offset = int(problem_ids.shape[1])
+
+            for agent in agents:
+                merged = []
+                for (keys, values), (a_keys, a_values) in zip(layers, agent.cache):
+                    merged.append(
+                        (
+                            torch.cat([keys, self._relocate(a_keys, offset)], dim=2),
+                            torch.cat([values, a_values], dim=2),
+                        )
+                    )
+                layers = merged
+                offset += agent.cache[0][0].shape[2]
+
+            cache = self._layers_to_cache(layers)
+            tail_ids = self.tokenizer(tail_prompt, return_tensors="pt").input_ids.to(self.device)
+            tail_len = int(tail_ids.shape[1])
+            positions = torch.arange(offset, offset + tail_len, device=self.device).unsqueeze(0)
+            out = self.model(
+                input_ids=tail_ids,
+                past_key_values=cache,
+                position_ids=positions,
+                use_cache=True,
+            )
+            cache = out.past_key_values
+            offset += tail_len
+            cache_tokens = offset
+
+            generator = torch.Generator(device=self.device).manual_seed(seed)
+            temperature = self.config.summarizer_temperature(swarm_type)
+            generated: list[int] = []
+            logits = out.logits[0, -1]
+            eos = self.tokenizer.eos_token_id
+            for _ in range(max_new):
+                token = self._sample(logits, temperature, generator)
+                if token == eos:
+                    break
+                generated.append(token)
+                out = self.model(
+                    input_ids=torch.tensor([[token]], device=self.device),
+                    past_key_values=cache,
+                    position_ids=torch.tensor([[offset]], device=self.device),
+                    use_cache=True,
+                )
+                cache = out.past_key_values
+                logits = out.logits[0, -1]
+                offset += 1
+
+        return SummarizerResult(
+            text=self.tokenizer.decode(generated, skip_special_tokens=True),
+            new_tokens=len(generated),
+            cache_tokens=cache_tokens,
+            seconds=time.perf_counter() - started,
+        )
+
+    def _sample(self, logits, temperature: float, generator) -> int:
+        import torch
+
+        if temperature <= 0:
+            return int(torch.argmax(logits))
+        scaled = logits.float() / temperature
+        top_k = self.config.summarizer_top_k
+        if top_k:
+            threshold = torch.topk(scaled, min(top_k, scaled.shape[-1])).values[-1]
+            scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
+        probs = torch.softmax(scaled, dim=-1)
+        # top-p nucleus filter
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cumulative = torch.cumsum(sorted_probs, dim=-1)
+        keep = cumulative - sorted_probs < self.config.summarizer_top_p
+        sorted_probs = sorted_probs * keep
+        sorted_probs = sorted_probs / sorted_probs.sum()
+        choice = torch.multinomial(sorted_probs, 1, generator=generator)
+        return int(sorted_idx[choice])
