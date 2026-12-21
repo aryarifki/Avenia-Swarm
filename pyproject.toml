@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avenia-swarm"
+version = "0.1.0"
+description = "Latent agent swarms for evolutionary discovery and optimization"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+# GPU engine dependencies, installed in the Kaggle kernel, never locally
+# by default: the archive/config/novelty core is pure Python.
+gpu = [
+    "torch",
+    "transformers>=4.54",
+    "accelerate",
+    "safetensors",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

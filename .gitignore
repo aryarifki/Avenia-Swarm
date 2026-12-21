@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.egg-info/
+# Run outputs and archives are data, not source. Results that back a
+# decision are copied into docs/results/ deliberately.
+runs/
+*.jsonl
+.kaggle/
