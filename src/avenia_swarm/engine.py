@@ -154,6 +154,40 @@ class LatentEngine:
         rotated_half = torch.cat([-keys[..., half:], keys[..., :half]], dim=-1)
         return keys * cos + rotated_half * sin
 
+    # -- prompt framing --------------------------------------------------
+    # The pilot v8 summarizer degenerated into repetition in both cache
+    # conditions: every prompt was sent raw, so the instruct model treated
+    # the instruction as text to continue instead of a command. All prompts
+    # now go through the tokenizer's chat template when it has one.
+
+    def _chat_text(self, user_text: str) -> str:
+        apply = getattr(self.tokenizer, "apply_chat_template", None)
+        if apply is None or not getattr(self.tokenizer, "chat_template", None):
+            return user_text
+        return apply(
+            [{"role": "user", "content": user_text}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+    def _encode(self, text: str):
+        return self.tokenizer(text, return_tensors="pt").input_ids.to(self.device)
+
+    def _summarizer_frame(self, problem: str, tail_prompt: str) -> tuple[str, str]:
+        """Split a chat-framed summarizer prompt around the agent caches.
+
+        Head opens the user turn with the problem; agent caches are
+        concatenated after it; tail carries the instruction, closes the
+        user turn, and opens the assistant turn for decoding.
+        """
+        framed = self._chat_text(problem)
+        marker = "<|im_end|>"
+        if marker in framed and problem in framed:
+            head = framed.split(problem)[0] + problem + "\n"
+            tail = f"\n{tail_prompt}{marker}\n<|im_start|>assistant\n"
+            return head, tail
+        return problem, tail_prompt
+
     # -- agent ---------------------------------------------------------
 
     def run_agent(self, prompt: str, latent_steps: int | None = None) -> AgentResult:
@@ -161,7 +195,7 @@ class LatentEngine:
 
         steps = self.config.latent_steps if latent_steps is None else latent_steps
         started = time.perf_counter()
-        ids = self.tokenizer(prompt, return_tensors="pt").input_ids.to(self.device)
+        ids = self._encode(self._chat_text(prompt))
         with torch.no_grad():
             out = self.model.model(input_ids=ids, use_cache=True)
             cache = out.past_key_values
@@ -204,6 +238,7 @@ class LatentEngine:
         swarm_type: SwarmType,
         max_new_tokens: int | None = None,
         seed: int = 0,
+        temperature: float | None = None,
     ) -> SummarizerResult:
         """Concatenate problem cache + relocated agent caches, prefill the
         tail (parent programs + instruction), then decode one program."""
@@ -211,8 +246,9 @@ class LatentEngine:
 
         started = time.perf_counter()
         max_new = max_new_tokens or self.config.summarizer_max_new_tokens
+        head_text, tail_text = self._summarizer_frame(problem, tail_prompt)
         with torch.no_grad():
-            problem_ids = self.tokenizer(problem, return_tensors="pt").input_ids.to(self.device)
+            problem_ids = self._encode(head_text)
             out = self.model.model(input_ids=problem_ids, use_cache=True)
             layers = self._cache_to_layers(out.past_key_values)
             offset = int(problem_ids.shape[1])
@@ -230,7 +266,7 @@ class LatentEngine:
                 offset += agent.cache[0][0].shape[2]
 
             cache = self._layers_to_cache(layers)
-            tail_ids = self.tokenizer(tail_prompt, return_tensors="pt").input_ids.to(self.device)
+            tail_ids = self._encode(tail_text)
             tail_len = int(tail_ids.shape[1])
             positions = torch.arange(offset, offset + tail_len, device=self.device).unsqueeze(0)
             out = self.model(
@@ -244,7 +280,8 @@ class LatentEngine:
             cache_tokens = offset
 
             generator = torch.Generator(device=self.device).manual_seed(seed)
-            temperature = self.config.summarizer_temperature(swarm_type)
+            if temperature is None:
+                temperature = self.config.summarizer_temperature(swarm_type)
             generated: list[int] = []
             logits = out.logits[0, -1]
             eos = self.tokenizer.eos_token_id

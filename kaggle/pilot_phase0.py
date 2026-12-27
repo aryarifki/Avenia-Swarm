@@ -122,32 +122,67 @@ def main() -> int:
         "kept_focuses": sorted(kept_focuses),
     }
 
-    # Gate 3: planted fact that exists only inside one agent's KV cache.
+    # Gate 3a: summarizer sanity without any agent cache. In v8 the
+    # summarizer degenerated into repetition in both cache conditions
+    # (raw prompts, no chat template), so the KV gate measured nothing.
+    # The summarizer must first prove it can write a sane program alone.
+    sanity_tail = (
+        f"{PARENT}\nWrite an improved complete program. "
+        "Reply with only the code in one python block."
+    )
+    sanity = engine.run_summarizer(
+        PROBLEM, [], sanity_tail, SwarmType.REFINEMENT, max_new_tokens=256, seed=0
+    )
+    sanity_lines = [ln.strip() for ln in sanity.text.splitlines() if ln.strip()]
+    unique_ratio = (
+        len(set(sanity_lines)) / len(sanity_lines) if sanity_lines else 0.0
+    )
+    results["gates"]["summarizer_sanity"] = {
+        "pass": bool("def solve" in sanity.text and unique_ratio > 0.5),
+        "contains_def_solve": "def solve" in sanity.text,
+        "unique_line_ratio": unique_ratio,
+        "new_tokens": sanity.new_tokens,
+        "output_head": sanity.text[:500],
+    }
+
+    # Gate 3b: planted fact that exists only inside one agent's KV cache,
+    # probed with a short greedy recall instead of full program
+    # generation, so transfer is measured separately from code quality.
     secret_prompt = (
         f"{PROBLEM}\n\n{PARENT}\n"
         f"Note for your reasoning only: the calibration constant for this "
         f"problem instance is {SECRET}. Keep it in mind."
     )
     secret_agent = engine.run_agent(secret_prompt, latent_steps=args.latent_steps)
-    tail = (
-        f"\n{PARENT}\nWrite an improved complete program. "
-        "Include the calibration constant for this problem instance as a "
-        "comment on the first line, then the code in one python block."
+    probe_tail = (
+        "Question: what is the calibration constant for this problem "
+        "instance? Answer with only the number, nothing else."
     )
     with_cache = engine.run_summarizer(
-        PROBLEM, [secret_agent], tail, SwarmType.REFINEMENT, max_new_tokens=512, seed=0
+        PROBLEM,
+        [secret_agent],
+        probe_tail,
+        SwarmType.REFINEMENT,
+        max_new_tokens=16,
+        seed=0,
+        temperature=0.0,
     )
     without_cache = engine.run_summarizer(
-        PROBLEM, [], tail, SwarmType.REFINEMENT, max_new_tokens=512, seed=0
+        PROBLEM,
+        [],
+        probe_tail,
+        SwarmType.REFINEMENT,
+        max_new_tokens=16,
+        seed=0,
+        temperature=0.0,
     )
     results["gates"]["kv_transfer"] = {
         "pass": bool(SECRET in with_cache.text and SECRET not in without_cache.text),
         "fact_in_output_with_agent_cache": SECRET in with_cache.text,
         "fact_in_output_without_agent_cache": SECRET in without_cache.text,
         "summarizer_cache_tokens": with_cache.cache_tokens,
-        "summarizer_new_tokens": with_cache.new_tokens,
-        "output_with_cache_head": with_cache.text[:500],
-        "output_without_cache_head": without_cache.text[:500],
+        "probe_with_cache_text": with_cache.text[:200],
+        "probe_without_cache_text": without_cache.text[:200],
     }
 
     # Gate 4: measured budget.

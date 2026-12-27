@@ -1,0 +1,63 @@
+"""Chat-template framing for agent and summarizer prompts.
+
+Regression context: pilot v8 sent every prompt raw, the instruct model
+continued the instruction as text, and the summarizer degenerated into
+repetition with and without agent cache, so the KV-transfer gate
+measured nothing. Prompts must go through the chat template, and the
+summarizer frame must split cleanly around the concatenated agent
+caches.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from avenia_swarm.engine import LatentEngine
+
+
+class FakeTokenizer:
+    chat_template = "fake"
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+        text = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        for message in messages:
+            text += f"<|im_start|>{message['role']}\n{message['content']}<|im_end|>\n"
+        if add_generation_prompt:
+            text += "<|im_start|>assistant\n"
+        return text
+
+
+def make_engine(tokenizer):
+    engine = object.__new__(LatentEngine)
+    engine.config = SimpleNamespace(model=SimpleNamespace(layers=2))
+    engine.tokenizer = tokenizer
+    return engine
+
+
+class TestFraming(unittest.TestCase):
+    def test_chat_text_uses_template(self):
+        engine = make_engine(FakeTokenizer())
+        framed = engine._chat_text("hello")
+        self.assertIn("<|im_start|>user\nhello<|im_end|>", framed)
+        self.assertTrue(framed.endswith("<|im_start|>assistant\n"))
+
+    def test_summarizer_frame_splits_around_agent_caches(self):
+        engine = make_engine(FakeTokenizer())
+        head, tail = engine._summarizer_frame("PROBLEM", "TAIL")
+        self.assertIn("<|im_start|>user\nPROBLEM\n", head)
+        self.assertNotIn("<|im_end|>", head.split("PROBLEM")[1])
+        self.assertEqual(
+            tail, "\nTAIL<|im_end|>\n<|im_start|>assistant\n"
+        )
+
+    def test_no_template_falls_back_to_raw(self):
+        engine = make_engine(SimpleNamespace(chat_template=None))
+        self.assertEqual(engine._chat_text("hello"), "hello")
+        self.assertEqual(engine._summarizer_frame("P", "T"), ("P", "T"))
+
+
+if __name__ == "__main__":
+    unittest.main()
