@@ -101,7 +101,21 @@ class LatentEngine:
     def _cache_to_layers(self, cache) -> list[tuple]:
         layers = []
         for layer in range(self.config.model.layers):
-            if hasattr(cache, "key_cache"):  # transformers DynamicCache
+            cache_layers = getattr(cache, "layers", None)
+            if cache_layers is not None:
+                # Current transformers DynamicCache: per-layer objects
+                # with .keys/.values, no key_cache list, not subscriptable
+                # into (keys, values) tuples. This is the shape Kaggle's
+                # transformers returns; the old branches below never see it.
+                layer_obj = cache_layers[layer]
+                keys = getattr(layer_obj, "keys", None)
+                if keys is None:
+                    keys = getattr(layer_obj, "key_cache", None)
+                values = getattr(layer_obj, "values", None)
+                if values is None:
+                    values = getattr(layer_obj, "value_cache", None)
+                layers.append((keys, values))
+            elif hasattr(cache, "key_cache"):  # older DynamicCache
                 layers.append((cache.key_cache[layer], cache.value_cache[layer]))
             else:  # legacy tuple of (keys, values)
                 layers.append((cache[layer][0], cache[layer][1]))
@@ -110,7 +124,12 @@ class LatentEngine:
     def _layers_to_cache(self, layers: list[tuple]):
         from transformers import DynamicCache
 
-        cache = DynamicCache()
+        try:
+            # Current transformers pre-creates per-layer slots from the
+            # model config; without it update() has no layer to write to.
+            cache = DynamicCache(config=self.model.config)
+        except TypeError:
+            cache = DynamicCache()
         for idx, (keys, values) in enumerate(layers):
             cache.update(keys, values, idx)
         return cache
