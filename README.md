@@ -1,3 +1,5 @@
+![Avenia Swarm banner: the one-eyed Avenia mark surrounded by a swarm of latent agent nodes, latent agents on VibeThinker-3B](assets/avenia-swarm-banner.svg)
+
 # Avenia Swarm
 
 Latent agent swarms for evolutionary discovery and optimization, built on the
