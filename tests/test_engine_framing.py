@@ -53,6 +53,22 @@ class TestFraming(unittest.TestCase):
             tail, "\nTAIL<|im_end|>\n<|im_start|>assistant\n"
         )
 
+    def test_no_think_prefills_closed_empty_think_block(self):
+        # v9 sanity burned its whole budget inside <think>; the tail
+        # must open the assistant turn with think already closed.
+        engine = make_engine(FakeTokenizer())
+        _, tail = engine._summarizer_frame("PROBLEM", "TAIL", no_think=True)
+        self.assertTrue(
+            tail.endswith(
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
+        )
+
+    def test_default_frame_has_no_think_prefill(self):
+        engine = make_engine(FakeTokenizer())
+        _, tail = engine._summarizer_frame("PROBLEM", "TAIL")
+        self.assertNotIn("<think>", tail)
+
     def test_no_template_falls_back_to_raw(self):
         engine = make_engine(SimpleNamespace(chat_template=None))
         self.assertEqual(engine._chat_text("hello"), "hello")

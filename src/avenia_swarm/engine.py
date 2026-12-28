@@ -38,6 +38,7 @@ if TYPE_CHECKING:  # pragma: no cover
 @dataclass
 class AgentResult:
     mean_hidden: np.ndarray
+    last_hidden: np.ndarray
     hidden_norms: list[float]
     cache: list[tuple]  # per layer: (keys, values), each (1, kv_heads, seq, head_dim)
     prompt_tokens: int
@@ -173,18 +174,30 @@ class LatentEngine:
     def _encode(self, text: str):
         return self.tokenizer(text, return_tensors="pt").input_ids.to(self.device)
 
-    def _summarizer_frame(self, problem: str, tail_prompt: str) -> tuple[str, str]:
+    # Pilot v9: the reasoning model spent the whole sanity budget inside
+    # its <think> block and never reached code. Prefilling an empty,
+    # already-closed think block at the start of the assistant turn is
+    # the standard no-think switch for Qwen-style templates.
+    NO_THINK_PREFILL = "<think>\n\n</think>\n\n"
+
+    def _summarizer_frame(
+        self, problem: str, tail_prompt: str, no_think: bool = False
+    ) -> tuple[str, str]:
         """Split a chat-framed summarizer prompt around the agent caches.
 
         Head opens the user turn with the problem; agent caches are
         concatenated after it; tail carries the instruction, closes the
-        user turn, and opens the assistant turn for decoding.
+        user turn, and opens the assistant turn for decoding. With
+        ``no_think`` the assistant turn opens with a prefilled empty
+        think block so decoding starts at the answer itself.
         """
         framed = self._chat_text(problem)
         marker = "<|im_end|>"
         if marker in framed and problem in framed:
             head = framed.split(problem)[0] + problem + "\n"
             tail = f"\n{tail_prompt}{marker}\n<|im_start|>assistant\n"
+            if no_think:
+                tail += self.NO_THINK_PREFILL
             return head, tail
         return problem, tail_prompt
 
@@ -222,6 +235,7 @@ class LatentEngine:
                 position += 1
         return AgentResult(
             mean_hidden=(hidden_sum / max(steps, 1)).cpu().numpy(),
+            last_hidden=hidden.float().cpu().numpy(),
             hidden_norms=norms,
             cache=self._cache_to_layers(cache),
             prompt_tokens=int(ids.shape[1]),
@@ -239,6 +253,7 @@ class LatentEngine:
         max_new_tokens: int | None = None,
         seed: int = 0,
         temperature: float | None = None,
+        no_think: bool = False,
     ) -> SummarizerResult:
         """Concatenate problem cache + relocated agent caches, prefill the
         tail (parent programs + instruction), then decode one program."""
@@ -246,7 +261,9 @@ class LatentEngine:
 
         started = time.perf_counter()
         max_new = max_new_tokens or self.config.summarizer_max_new_tokens
-        head_text, tail_text = self._summarizer_frame(problem, tail_prompt)
+        head_text, tail_text = self._summarizer_frame(
+            problem, tail_prompt, no_think=no_think
+        )
         with torch.no_grad():
             problem_ids = self._encode(head_text)
             out = self.model.model(input_ids=problem_ids, use_cache=True)
