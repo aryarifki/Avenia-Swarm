@@ -248,3 +248,52 @@ class TestAgentCountCurve(unittest.TestCase):
             self._points({1: True, 12: False}),
             prompt_only_valid=True, sanity_pass=False)
         self.assertIn("summarizer_broken", out["verdict"])
+
+
+class TestGenerationFormatV17(unittest.TestCase):
+    def test_extract_first_block_stops_at_fence(self):
+        block = pilot.extract_code_block(
+            pilot.CODE_PREFILL,
+            "\n    return [(0.5, 0.5, 0.5)] * n\n```\n"
+            "Explanation that must not reach the evaluator.\n"
+            "```python\ndef solve(n):\n    return []\n```",
+            new_tokens=200)
+        self.assertEqual(block["stopped_by"], "fence")
+        self.assertTrue(block["fence_emitted"])
+        self.assertNotIn("Explanation", block["program"])
+        self.assertEqual(block["program"].count("def solve"), 1)
+
+    def test_extract_no_fence_token_limit(self):
+        block = pilot.extract_code_block(
+            pilot.CODE_PREFILL,
+            "\n    return [(0.5, 0.5, 0.5)] * n",
+            new_tokens=pilot.SOLVE_MAX_NEW_TOKENS)
+        self.assertEqual(block["stopped_by"], "token_limit")
+        self.assertFalse(block["fence_emitted"])
+        self.assertEqual(block["token_budget"], 256)
+
+    def test_extract_no_fence_ended_early(self):
+        block = pilot.extract_code_block(
+            pilot.CODE_PREFILL, "\n    return []", new_tokens=12)
+        self.assertEqual(block["stopped_by"], "ended_without_fence")
+
+    def test_sanity_floor_invalid_voids_curve(self):
+        points = {n: {"valid": True,
+                      "total_latent_positions": 20 * n}
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_agent_curve_v17(
+            points, prompt_only_valid=True, sanity_valid=False)
+        self.assertIn("format_or_model_floor_invalid",
+                      out["verdict"])
+        self.assertFalse(out["sanity_floor_valid"])
+        self.assertFalse(out["latent_load_implicated"])
+
+    def test_sanity_floor_valid_curve_readable(self):
+        points = {n: {"valid": n <= 6,
+                      "total_latent_positions": 20 * n}
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_agent_curve_v17(
+            points, prompt_only_valid=True, sanity_valid=True)
+        self.assertTrue(out["sanity_floor_valid"])
+        self.assertEqual(out["last_valid_agents"], 6)
+        self.assertTrue(out["latent_load_implicated"])

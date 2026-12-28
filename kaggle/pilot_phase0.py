@@ -1,4 +1,4 @@
-"""Phase 0 pilot v16: agent-count curve at a 20-step latent cap.
+"""Phase 0 pilot v17: generation-format repair, agent-count curve rerun.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -39,22 +39,27 @@ quality criteria (unique-line ratio 0.791) but the program itself
 was syntactically invalid and the evaluator gave no score. The
 break point narrowed to 25-30 latent steps for one agent.
 
-v16 tests the accumulation hypothesis: damage tracks the total
-latent positions in the summarizer, so agent count spends the
-readability budget (12 agents x 20 steps = 240 latent positions):
+v16 tested the accumulation hypothesis and could not reach it: no
+point on the 1/3/6/12 curve wrote a valid program, the 12-agent
+prompt-only comparator was invalid too, and the no-cache sanity
+had only ever passed surface quality, never evaluator validity.
+Generation format failed first: 512 tokens with no brake, the
+model writing past the end of the code.
 
-- agent-count curve 1/3/6/12, each agent prompt + 20 latent steps,
-  nested subsets of the same 12 focus agents (round-robin across
-  focuses, so only the count changes), caches concatenated with
-  default inv_freq relocation into one summarizer writing solve
-  from the code-fence prefill (512 tokens);
-- each point judged strictly: continuation quality, program
-  validity under the packing evaluator (load error verbatim),
-  sum-of-radii scores n=1/5/10/20 when valid; the largest agent
-  count whose program is valid is the headline result;
-- comparators: summarizer with no agent cache (sanity) and all
-  12 agents prompt-only (no latent positions), separating agent
-  count load from latent-position load;
+v17 repairs the format, then reruns the same curve:
+
+- solve-writing summarizer budget cut 512 -> 256 tokens, tail
+  asks for a short complete program (at most 30 lines, no
+  docstring or comments) and an immediately closed fence;
+- only the first code block is extracted for the evaluator, cut
+  at the first closing fence; each point records tokens used and
+  whether extraction stopped at the fence or the token limit;
+- agent-count curve 1/3/6/12 at cap 20, nested subsets as v16,
+  judged by program validity and evaluator scores n=1/5/10/20;
+- comparators: no-cache sanity now also judged by evaluator
+  validity and score as the floor, plus 12 agents prompt-only;
+  if the sanity floor itself is invalid, the verdict says the
+  format/model is still broken and the curve cannot be read;
 - sanity, latent loop, budget as before; novelty data only. The
   fact probe is not repeated.
 
@@ -385,16 +390,63 @@ def code_continuation_quality(text: str) -> dict:
     }
 
 
-def extract_program(prefill: str, continuation: str) -> str:
-    """Program text from the code-fence prefill plus continuation,
-    cut at the closing fence if the model emitted one."""
+SOLVE_MAX_NEW_TOKENS = 256
+
+
+def extract_code_block(prefill: str, continuation: str,
+                       new_tokens: int,
+                       budget: int = SOLVE_MAX_NEW_TOKENS) -> dict:
+    """First code block from the code-fence prefill plus
+    continuation, cut at the first closing fence. Records how
+    extraction stopped: at the fence, at the token limit with no
+    fence emitted, or generation ended without a fence."""
     text = prefill + continuation
     if text.startswith("```python"):
         text = text[len("```python"):]
     fence = text.find("```")
     if fence != -1:
-        text = text[:fence]
-    return text.strip() + "\n"
+        program = text[:fence]
+        stopped_by = "fence"
+    else:
+        program = text
+        stopped_by = ("token_limit" if new_tokens >= budget
+                      else "ended_without_fence")
+    return {
+        "program": program.strip() + "\n",
+        "stopped_by": stopped_by,
+        "fence_emitted": fence != -1,
+        "new_tokens": int(new_tokens),
+        "token_budget": int(budget),
+    }
+
+
+def extract_program(prefill: str, continuation: str) -> str:
+    """Program text from the code-fence prefill plus continuation,
+    cut at the closing fence if the model emitted one."""
+    return extract_code_block(prefill, continuation, 0)["program"]
+
+
+def interpret_agent_curve_v17(points: dict, prompt_only_valid: bool,
+                              sanity_valid: bool) -> dict:
+    """v17 verdict with the no-cache sanity judged by evaluator
+    validity as the floor. If the floor itself is invalid, the
+    format/model is still broken and the curve cannot be read as
+    latent accumulation, whatever the points say."""
+    base = interpret_agent_curve(
+        points, prompt_only_valid=prompt_only_valid,
+        sanity_pass=sanity_valid)
+    base["sanity_floor_valid"] = bool(sanity_valid)
+    if not sanity_valid:
+        base["verdict"] = (
+            "format_or_model_floor_invalid: even the no-cache "
+            "sanity program is not evaluator-valid after the "
+            "format repair, so the agent curve cannot be read "
+            "as latent accumulation")
+        base["remedy"] = ("fix generation format/model path until "
+                          "the no-cache floor writes a valid "
+                          "program, then rerun the curve")
+        base["latent_load_implicated"] = False
+    return base
 
 
 def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
@@ -477,7 +529,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v16-agent-count-curve",
+    results: dict = {"version": "v17-generation-format",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -525,18 +577,28 @@ def main() -> int:
     # signature.
     sanity_tail = (
         f"{PARENT}\nWrite an improved complete program. "
-        "Reply with only the code in one python block."
+        "Keep it short: at most 30 lines, no docstring, no "
+        "comments. Reply with only the code in one python block "
+        "and close the fence immediately after the function."
     )
     sanity = engine.run_summarizer(
         PROBLEM, [], sanity_tail, SwarmType.REFINEMENT,
-        max_new_tokens=384, seed=0, no_think=True,
+        max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=0, no_think=True,
         assistant_prefill=CODE_PREFILL,
     )
     sanity_quality = code_continuation_quality(sanity.text)
+    sanity_block = extract_code_block(
+        CODE_PREFILL, sanity.text, sanity.new_tokens)
+    sanity_evaluator = evaluate_packing(sanity_block["program"])
     results["gates"]["summarizer_sanity"] = {
         **sanity_quality,
         "prefill": CODE_PREFILL,
         "new_tokens": sanity.new_tokens,
+        "token_budget": SOLVE_MAX_NEW_TOKENS,
+        "stopped_by": sanity_block["stopped_by"],
+        "fence_emitted": sanity_block["fence_emitted"],
+        "program_head": sanity_block["program"][:2000],
+        "evaluator": sanity_evaluator,
         "output_head": sanity.text[:500],
     }
 
@@ -554,10 +616,12 @@ def main() -> int:
     def run_point(label, subset):
         out = engine.run_summarizer(
             PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-            max_new_tokens=512, seed=0, no_think=True,
-            assistant_prefill=CODE_PREFILL,
+            max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=0,
+            no_think=True, assistant_prefill=CODE_PREFILL,
         )
-        program = extract_program(CODE_PREFILL, out.text)
+        block = extract_code_block(
+            CODE_PREFILL, out.text, out.new_tokens)
+        program = block["program"]
         return {
             "agents": len(subset),
             "total_agent_cache_tokens": int(sum(
@@ -567,6 +631,9 @@ def main() -> int:
                 for a in subset)),
             "summarizer_cache_tokens": out.cache_tokens,
             "new_tokens": out.new_tokens,
+            "token_budget": SOLVE_MAX_NEW_TOKENS,
+            "stopped_by": block["stopped_by"],
+            "fence_emitted": block["fence_emitted"],
             "seconds": out.seconds,
             "quality": code_continuation_quality(out.text),
             "program_head": program[:2000],
@@ -595,19 +662,18 @@ def main() -> int:
             "total_latent_positions": pt["total_latent_positions"]}
         for n, pt in points.items()
     }
-    interpretation = interpret_agent_curve(
+    interpretation = interpret_agent_curve_v17(
         curve_points,
         prompt_only_valid=bool(prompt_only["evaluator"].get("valid")),
-        sanity_pass=bool(sanity_quality["pass"]),
+        sanity_valid=bool(sanity_evaluator.get("valid")),
     )
     results["gates"]["agent_count_curve"] = {
         # The curve is a measurement: the gate proves it was taken
-        # honestly (sanity comparator sane, every point and the
-        # prompt-only comparator recorded with an evaluator
-        # verdict). Where validity breaks is the result, in
-        # interpretation.
+        # honestly (sanity floor and every point recorded with an
+        # evaluator verdict). Whether the floor or any point is
+        # valid is the result, in interpretation.
         "pass": bool(
-            sanity_quality["pass"]
+            "valid" in sanity_evaluator
             and len(points) == len(counts)
             and all("valid" in pt["evaluator"]
                     for pt in points.values())
