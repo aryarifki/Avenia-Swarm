@@ -1,10 +1,11 @@
-"""v11 KV diagnostic matrix: variant separation and interpretation.
+"""v12 insertion dissection: variant separation and interpretation.
 
-The matrix only isolates the breakage if the five conditions differ
-solely in where the fact lives and each outcome pattern maps to one
-named cause. v11 adds the plain positive control: if the fact in the
-summarizer's own prompt does not surface under the forced answer
-prefill, cache variants prove nothing.
+v11 locked insertion_breaks_it. v12 varies only insertion mechanics
+on a prompt-only agent cache: baseline mid-turn splice, no
+relocation, cache as prefix, relocation with the model's own
+inv_freq (v11 read rope_theta from config with a silent default).
+Tail position_ids already continued after head + cache in v11, so
+that suspect is audited in code, not re-run as a condition.
 """
 
 import importlib.util
@@ -23,83 +24,49 @@ spec.loader.exec_module(pilot)
 
 
 class TestProbeVariants(unittest.TestCase):
-    def test_five_variants_differ_only_in_fact_location(self):
+    def test_six_conditions_prompt_only_cache(self):
         variants = pilot.probe_variants(latent_steps=40)
         self.assertEqual(
             [v["name"] for v in variants],
-            ["prompt_only_cache", "latent_full_cache",
-             "wrong_secret_cache", "no_cache", "positive_plain"],
+            ["baseline_mid", "mid_no_relocate", "prefix",
+             "mid_model_inv_freq", "no_cache", "positive_plain"],
         )
-        by_name = {v["name"]: v for v in variants}
-        self.assertEqual(by_name["prompt_only_cache"]["latent_steps"], 0)
-        self.assertEqual(by_name["latent_full_cache"]["latent_steps"], 40)
+        for v in variants[:4]:
+            self.assertEqual(v["fact"], pilot.SECRET)
+            self.assertEqual(v["latent_steps"], 0)
         self.assertEqual(
-            by_name["prompt_only_cache"]["fact"],
-            by_name["latent_full_cache"]["fact"],
+            [v["insertion"] for v in variants[:4]],
+            ["mid", "mid_no_relocate", "prefix", "mid_model_inv_freq"],
         )
-        self.assertNotEqual(
-            by_name["wrong_secret_cache"]["fact"],
-            by_name["latent_full_cache"]["fact"],
-        )
-        self.assertIsNone(by_name["no_cache"]["fact"])
-        self.assertIsNone(by_name["positive_plain"]["fact"])
-        self.assertTrue(by_name["positive_plain"]["fact_in_prompt"])
+        self.assertIsNone(variants[4]["fact"])
+        self.assertTrue(variants[5]["fact_in_prompt"])
         self.assertIn(pilot.SECRET, pilot.POSITIVE_TAIL)
-        self.assertEqual(
-            pilot.ANSWER_PREFILL, "The calibration constant is"
-        )
-        self.assertEqual(pilot.CODE_PREFILL, "```python\ndef solve(n):")
-
-    def test_wrong_secret_prompt_never_contains_true_secret(self):
-        prompt = pilot.secret_prompt(pilot.WRONG_SECRET)
-        self.assertIn(pilot.WRONG_SECRET, prompt)
-        self.assertNotIn(pilot.SECRET, prompt)
-        self.assertNotIn(pilot.SECRET, pilot.PROBLEM)
-        self.assertNotIn(pilot.SECRET, pilot.PROBE_TAIL)
+        self.assertEqual(pilot.ANSWER_PREFILL,
+                         "The calibration constant is")
 
 
 class TestInterpretMatrix(unittest.TestCase):
-    def found(self, prompt_only, latent_full, wrong=False, none=False,
-              positive=True):
-        return {
-            "prompt_only_cache": prompt_only,
-            "latent_full_cache": latent_full,
-            "wrong_secret_cache": wrong,
-            "no_cache": none,
-            "positive_plain": positive,
-        }
+    def found(self, hits=(), no_cache=False, positive=True):
+        out = {n: n in hits for n in pilot.CACHE_CONDITIONS}
+        out["no_cache"] = no_cache
+        out["positive_plain"] = positive
+        return out
 
-    def test_positive_plain_failure_blames_prefill_or_model(self):
-        self.assertTrue(
-            pilot.interpret_matrix(
-                self.found(False, False, positive=False)
-            ).startswith("prefill_or_model")
-        )
+    def test_no_hit_means_dissect_formula(self):
+        self.assertTrue(pilot.interpret_matrix(self.found())
+                        .startswith("insertion_still_breaks_it"))
 
-    def test_both_transfer(self):
-        self.assertTrue(
-            pilot.interpret_matrix(self.found(True, True))
-            .startswith("transfer_works")
-        )
+    def test_first_hit_names_component(self):
+        for name in pilot.CACHE_CONDITIONS:
+            text = pilot.interpret_matrix(self.found(hits=(name,)))
+            self.assertTrue(text.startswith(f"first_hit={name}"), text)
 
-    def test_prompt_only_transfer_blames_latent_positions(self):
-        self.assertTrue(
-            pilot.interpret_matrix(self.found(True, False))
-            .startswith("latent_positions_break_it")
-        )
-
-    def test_neither_transfer_blames_insertion(self):
-        self.assertTrue(
-            pilot.interpret_matrix(self.found(False, False))
-            .startswith("insertion_breaks_it")
-        )
-
-    def test_fact_in_control_means_probe_leaks(self):
-        for kwargs in ({"wrong": True}, {"none": True}):
-            self.assertTrue(
-                pilot.interpret_matrix(self.found(True, True, **kwargs))
-                .startswith("probe_leaks")
-            )
+    def test_leak_and_positive_failure(self):
+        self.assertTrue(pilot.interpret_matrix(
+            self.found(hits=("prefix",), no_cache=True))
+            .startswith("probe_leaks"))
+        self.assertTrue(pilot.interpret_matrix(
+            self.found(positive=False)).startswith("prefill_or_model"))
 
 
 if __name__ == "__main__":

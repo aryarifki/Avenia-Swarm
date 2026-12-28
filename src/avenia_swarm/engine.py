@@ -99,6 +99,35 @@ class LatentEngine:
         cfg = self.model.config
         return float(getattr(cfg, "rope_theta", 10000.0))
 
+    def model_inv_freq(self):
+        """The model's own RoPE inv_freq buffer, or None.
+
+        Pilot v12 audit: relocation read rope_theta from the config
+        with a silent 10000.0 default and never checked it against
+        the rotary embedding the model actually uses. If transformers
+        moved theta (rope_parameters) or the model ships a different
+        theta, relocated keys are rotated by the wrong angles and
+        become unreadable. The buffer is the ground truth.
+        """
+        for holder in (getattr(self.model, "model", None), self.model):
+            rotary = getattr(holder, "rotary_emb", None)
+            inv = getattr(rotary, "inv_freq", None)
+            if inv is not None:
+                return inv.detach()
+        return None
+
+    def rope_audit(self) -> dict:
+        inv = self.model_inv_freq()
+        audit = {"config_rope_theta": self.rope_theta,
+                 "model_inv_freq_present": inv is not None}
+        if inv is not None and inv.numel() > 1:
+            head_dim = int(inv.numel()) * 2
+            audit["model_inv_freq_head"] = [float(x) for x in inv[:4]]
+            audit["model_theta_derived"] = float(
+                inv[1].float() ** (-head_dim / 2)
+            )
+        return audit
+
     def _cache_to_layers(self, cache) -> list[tuple]:
         layers = []
         for layer in range(self.config.model.layers):
@@ -135,18 +164,23 @@ class LatentEngine:
             cache.update(keys, values, idx)
         return cache
 
-    def _relocate(self, keys, delta: int):
+    def _relocate(self, keys, delta: int, inv_freq=None):
         """Rotate cached keys by delta positions (torch twin of
-        latent_math.relocate_keys, whose identity is unit-tested)."""
+        latent_math.relocate_keys, whose identity is unit-tested).
+        ``inv_freq`` overrides the config-derived frequencies with
+        the model's own buffer (pilot v12 diagnostic)."""
         import torch
 
         if delta == 0:
             return keys
         head_dim = keys.shape[-1]
-        inv_freq = 1.0 / (
-            self.rope_theta
-            ** (torch.arange(0, head_dim, 2, device=keys.device, dtype=torch.float32) / head_dim)
-        )
+        if inv_freq is None:
+            inv_freq = 1.0 / (
+                self.rope_theta
+                ** (torch.arange(0, head_dim, 2, device=keys.device, dtype=torch.float32) / head_dim)
+            )
+        else:
+            inv_freq = inv_freq.to(device=keys.device, dtype=torch.float32)
         angles = delta * inv_freq
         emb = torch.cat([angles, angles], dim=-1)
         cos = emb.cos().to(keys.dtype)
@@ -264,9 +298,26 @@ class LatentEngine:
         temperature: float | None = None,
         no_think: bool = False,
         assistant_prefill: str = "",
+        insertion: str = "mid",
     ) -> SummarizerResult:
         """Concatenate problem cache + relocated agent caches, prefill the
-        tail (parent programs + instruction), then decode one program."""
+        tail (parent programs + instruction), then decode one program.
+
+        ``insertion`` (pilot v12 dissection of insertion_breaks_it):
+        - "mid": baseline, agent caches spliced after the problem
+          inside the user turn, keys relocated by the head length
+          using config rope_theta;
+        - "mid_no_relocate": same splice, offset zero;
+        - "mid_model_inv_freq": same splice and delta, but rotation
+          uses the model's own inv_freq buffer;
+        - "prefix": agent caches first at their original positions,
+          head prefilled on top at continuing position_ids.
+        Tail and decode position_ids always continue after
+        head + inserted cache (audited correct in v11 code).
+        """
+        if insertion not in ("mid", "mid_no_relocate",
+                             "mid_model_inv_freq", "prefix"):
+            raise ValueError(f"unknown insertion mode {insertion!r}")
         import torch
 
         started = time.perf_counter()
@@ -277,21 +328,45 @@ class LatentEngine:
         )
         with torch.no_grad():
             problem_ids = self._encode(head_text)
-            out = self.model.model(input_ids=problem_ids, use_cache=True)
-            layers = self._cache_to_layers(out.past_key_values)
-            offset = int(problem_ids.shape[1])
-
-            for agent in agents:
-                merged = []
-                for (keys, values), (a_keys, a_values) in zip(layers, agent.cache):
-                    merged.append(
-                        (
-                            torch.cat([keys, self._relocate(a_keys, offset)], dim=2),
-                            torch.cat([values, a_values], dim=2),
-                        )
-                    )
-                layers = merged
-                offset += agent.cache[0][0].shape[2]
+            if insertion == "prefix" and agents:
+                layers = [(k, v) for k, v in agents[0].cache]
+                offset = int(agents[0].cache[0][0].shape[2])
+                for agent in agents[1:]:
+                    layers = [
+                        (torch.cat([k, self._relocate(ak, offset)], dim=2),
+                         torch.cat([v, av], dim=2))
+                        for (k, v), (ak, av) in zip(layers, agent.cache)
+                    ]
+                    offset += agent.cache[0][0].shape[2]
+                head_len = int(problem_ids.shape[1])
+                head_cache = self._layers_to_cache(layers)
+                out = self.model.model(
+                    input_ids=problem_ids,
+                    past_key_values=head_cache,
+                    position_ids=torch.arange(
+                        offset, offset + head_len, device=self.device
+                    ).unsqueeze(0),
+                    use_cache=True,
+                )
+                layers = self._cache_to_layers(out.past_key_values)
+                offset += head_len
+            else:
+                out = self.model.model(input_ids=problem_ids, use_cache=True)
+                layers = self._cache_to_layers(out.past_key_values)
+                offset = int(problem_ids.shape[1])
+                inv = (self.model_inv_freq()
+                       if insertion == "mid_model_inv_freq" else None)
+                for agent in agents:
+                    delta = 0 if insertion == "mid_no_relocate" else offset
+                    layers = [
+                        (torch.cat(
+                            [keys, self._relocate(a_keys, delta, inv_freq=inv)],
+                            dim=2),
+                         torch.cat([values, a_values], dim=2))
+                        for (keys, values), (a_keys, a_values)
+                        in zip(layers, agent.cache)
+                    ]
+                    offset += agent.cache[0][0].shape[2]
 
             cache = self._layers_to_cache(layers)
             tail_ids = self._encode(tail_text)

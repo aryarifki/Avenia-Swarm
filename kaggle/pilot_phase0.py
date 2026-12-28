@@ -1,4 +1,4 @@
-"""Phase 0 pilot v11: forced-answer KV diagnostic matrix on one Kaggle T4.
+"""Phase 0 pilot v12: cache-insertion dissection on one Kaggle T4.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -109,57 +109,57 @@ def secret_prompt(fact: str) -> str:
 
 
 def probe_variants(latent_steps: int) -> list[dict]:
-    """The five probe conditions. Question, forced answer prefill,
-    decoding, and framing are identical; only where the fact lives
-    differs: agent cache, nowhere, or the summarizer's own prompt
-    (plain positive control)."""
+    """v12 insertion dissection. Prompt-only agent cache in every
+    cache condition so latent positions cannot confound; only the
+    insertion mechanics differ. Tail position_ids already continue
+    after head + inserted cache in the v11 code (audited), so the
+    fourth cache condition instead relocates with the model's own
+    inv_freq buffer: v11 relocation read rope_theta from config
+    with a silent 10000.0 default, never verified."""
+    base = {"fact": SECRET, "latent_steps": 0}
     return [
-        {"name": "prompt_only_cache", "fact": SECRET, "latent_steps": 0},
-        {"name": "latent_full_cache", "fact": SECRET,
-         "latent_steps": latent_steps},
-        {"name": "wrong_secret_cache", "fact": WRONG_SECRET,
-         "latent_steps": latent_steps},
-        {"name": "no_cache", "fact": None, "latent_steps": None},
+        {"name": "baseline_mid", **base, "insertion": "mid"},
+        {"name": "mid_no_relocate", **base,
+         "insertion": "mid_no_relocate"},
+        {"name": "prefix", **base, "insertion": "prefix"},
+        {"name": "mid_model_inv_freq", **base,
+         "insertion": "mid_model_inv_freq"},
+        {"name": "no_cache", "fact": None, "latent_steps": None,
+         "insertion": "mid"},
         {"name": "positive_plain", "fact": None, "latent_steps": None,
-         "fact_in_prompt": True},
+         "insertion": "mid", "fact_in_prompt": True},
     ]
 
 
+CACHE_CONDITIONS = ("baseline_mid", "mid_no_relocate", "prefix",
+                    "mid_model_inv_freq")
+
+CAUSE = {
+    "baseline_mid": "baseline transfers this run; v11 failure was "
+                    "not insertion mechanics",
+    "mid_no_relocate": "relocation itself breaks it: unrelocated "
+                       "keys transfer, rotated keys do not",
+    "prefix": "mid-turn splice breaks it: cache as prefix "
+              "transfers, spliced inside the user turn does not",
+    "mid_model_inv_freq": "config rope_theta was wrong: rotating "
+                          "with the model inv_freq transfers",
+}
+
+
 def interpret_matrix(found: dict[str, bool]) -> str:
-    """Read the diagnostic matrix. ``found`` maps variant name to
-    whether the true SECRET appeared in that variant's output."""
-    if found.get("wrong_secret_cache") or found.get("no_cache"):
-        return (
-            "probe_leaks: the true fact appeared without a cache that "
-            "contains it, so recall in the other variants proves nothing"
-        )
+    if found.get("no_cache"):
+        return ("probe_leaks: the true fact appeared with no cache, "
+                "so recall elsewhere proves nothing")
     if not found.get("positive_plain"):
-        return (
-            "prefill_or_model: even with the fact written in the "
-            "summarizer's own prompt the forced answer did not carry "
-            "it, so cache variants prove nothing this run"
-        )
-    prompt_only = bool(found.get("prompt_only_cache"))
-    latent_full = bool(found.get("latent_full_cache"))
-    if prompt_only and latent_full:
-        return (
-            "transfer_works: prompt-only and latent caches both carry "
-            "the fact; the v9 failure was framing/think budget"
-        )
-    if prompt_only and not latent_full:
-        return (
-            "latent_positions_break_it: prompt cache transfers, latent "
-            "cache does not; damage is in the latent positions/cache"
-        )
-    if latent_full and not prompt_only:
-        return (
-            "latent_only: latent cache transfers but prompt-only does "
-            "not; inspect prompt-cache framing before concluding"
-        )
-    return (
-        "insertion_breaks_it: neither cache transfers; damage is in "
-        "cache insertion, RoPE relocation, or summarizer framing"
-    )
+        return ("prefill_or_model: fact in the summarizer prompt did "
+                "not surface; cache conditions prove nothing")
+    hits = [n for n in CACHE_CONDITIONS if found.get(n)]
+    if not hits:
+        return ("insertion_still_breaks_it: no insertion variant "
+                "transfers; dissect relocation formula / cache "
+                "representation line by line")
+    return "first_hit=" + hits[0] + ": " + CAUSE[hits[0]] + (
+        "; also hits: " + ", ".join(hits[1:]) if len(hits) > 1 else "")
 
 
 def novelty_metrics(agents, agent_focus, focuses) -> dict:
@@ -195,7 +195,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v11-forced-answer-matrix",
+    results: dict = {"version": "v12-insertion-dissection",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -210,6 +210,7 @@ def main() -> int:
     engine = LatentEngine.load(config)
     results["measurements"]["model_load_seconds"] = time.perf_counter() - started
     results["measurements"]["gamma"] = engine._gamma
+    results["measurements"]["rope_audit"] = engine.rope_audit()
 
     # Latent loop sanity on a small agent set; novelty metrics recorded
     # alongside as data, not a gate.
@@ -290,10 +291,12 @@ def main() -> int:
             temperature=0.0,
             no_think=True,
             assistant_prefill=ANSWER_PREFILL,
+            insertion=spec["insertion"],
         )
         variants[spec["name"]] = {
             "fact": spec["fact"],
             "fact_in_prompt": bool(spec.get("fact_in_prompt")),
+            "insertion": spec["insertion"],
             "latent_steps": spec["latent_steps"],
             "agent_cache_tokens": agent_cache_tokens,
             "summarizer_cache_tokens": probe.cache_tokens,
@@ -303,12 +306,12 @@ def main() -> int:
             "seconds": probe.seconds,
         }
     found = {name: v["secret_in_output"] for name, v in variants.items()}
-    controls_clean = not found["wrong_secret_cache"] and not found["no_cache"]
+    controls_clean = not found["no_cache"]
     results["gates"]["kv_matrix"] = {
         "pass": bool(
             controls_clean
             and found["positive_plain"]
-            and (found["prompt_only_cache"] or found["latent_full_cache"])
+            and any(found[n] for n in CACHE_CONDITIONS)
         ),
         "answer_prefill": ANSWER_PREFILL,
         "variants": variants,

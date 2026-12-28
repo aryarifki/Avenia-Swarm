@@ -98,6 +98,20 @@ class TestFraming(unittest.TestCase):
         self.assertEqual(engine._chat_text("hello"), "hello")
         self.assertEqual(engine._summarizer_frame("P", "T"), ("P", "T"))
 
+class TestInsertionModes(unittest.TestCase):
+    def test_unknown_insertion_mode_rejected(self):
+        engine = make_engine(FakeTokenizer())
+        with self.assertRaises(ValueError):
+            engine.run_summarizer("P", [], "T", None, insertion="sideways")
+
+    def test_rope_audit_without_model_buffer(self):
+        engine = make_engine(FakeTokenizer())
+        engine.model = SimpleNamespace(
+            config=SimpleNamespace(rope_theta=1000000.0), model=None)
+        audit = engine.rope_audit()
+        self.assertEqual(audit["config_rope_theta"], 1000000.0)
+        self.assertFalse(audit["model_inv_freq_present"])
+
 
 if __name__ == "__main__":
     unittest.main()
