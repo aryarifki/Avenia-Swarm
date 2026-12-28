@@ -1,4 +1,4 @@
-"""Phase 0 pilot v13: production latent path on one Kaggle T4.
+"""Phase 0 pilot v14: latent-step damage curve on one Kaggle T4.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -23,18 +23,25 @@ keys were rotated by wrong angles. Relocating with the model's
 inv_freq buffer transferred the planted fact exactly, and every
 gate passed for the first time.
 
-v13 is the bridge to the production path:
+v13 made inv_freq relocation the engine default; the prompt-only
+cache transferred (v12) but the full 40-step latent cache did not
+("for7339520"), and the 12-agent concatenation degenerated. Latent
+positions are the remaining suspect.
 
-- engine relocation uses the model inv_freq buffer by default and
-  fails loudly if it is unavailable (no config-theta fallback);
-- one full latent agent (prompt + 40 latent steps) carrying the
-  planted fact, spliced mid-turn with the new default relocation,
-  forced-answer probe, plus no-cache and plain-positive controls;
-- all focus agents (12 = 3 focuses x 4) run latent, their caches
-  concatenated into one summarizer that writes solve(n) from a
-  code-fence prefill; gate judges code continuation, and a small
-  circle-packing evaluator scores the result as data, not a gate;
-- sanity, latent loop, budget as before; novelty data only.
+v14 measures the damage curve per latent step:
+
+- one fact agent runs 40 latent steps; its cache is sliced to
+  prompt + 0/1/5/10/20/40 latent positions from the same trajectory
+  (step 0 from a separate prompt-only run), each slice spliced
+  mid-turn with default inv_freq relocation, forced-answer probe;
+- prompt-only-after-latent: the full agent's cache cut back to the
+  prompt segment, proving whether running latent damages the prompt
+  segment or only the latent positions pollute attention;
+- no-cache and plain-positive controls as in v13;
+- per-segment key/value norm statistics (prompt vs latent) as
+  explanatory data for the curve;
+- sanity, latent loop, budget as before; novelty data only; the
+  multi-agent concatenation is not repeated until the curve is known.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -110,34 +117,122 @@ def secret_prompt(fact: str) -> str:
     )
 
 
-def probe_variants(latent_steps: int) -> list[dict]:
-    """v13 production probe: one full latent agent carrying the
-    fact, spliced mid-turn with the engine's default relocation
-    (model inv_freq since v13), plus the two controls that prove
-    the probe itself is honest."""
-    return [
-        {"name": "latent_full", "fact": SECRET,
-         "latent_steps": latent_steps, "insertion": "mid"},
-        {"name": "no_cache", "fact": None, "latent_steps": None,
-         "insertion": "mid"},
-        {"name": "positive_plain", "fact": None, "latent_steps": None,
-         "insertion": "mid", "fact_in_prompt": True},
+CURVE_STEPS = (0, 1, 5, 10, 20, 40)
+
+
+def probe_variants(latent_steps: int = 40) -> list[dict]:
+    """v14 damage curve: the fact agent's cache sliced to prompt +
+    N latent positions for N in CURVE_STEPS (capped at latent_steps),
+    the prompt-only-after-latent cut, plus the two controls.
+
+    ``slice_steps`` is how many latent positions of the full agent's
+    cache are kept; step 0 runs a separate prompt-only agent so the
+    prompt-only-after-latent cut can prove the prompt segment itself
+    survived the latent run."""
+    steps = [n for n in CURVE_STEPS if n <= latent_steps]
+    if latent_steps not in steps:
+        steps.append(latent_steps)
+    variants = [
+        {"name": f"steps_{n}", "fact": SECRET, "slice_steps": n,
+         "insertion": "mid"}
+        for n in steps
     ]
+    variants.append({"name": "prompt_only_after_latent", "fact": SECRET,
+                     "slice_steps": 0, "after_latent": True,
+                     "insertion": "mid"})
+    variants.append({"name": "no_cache", "fact": None,
+                     "slice_steps": None, "insertion": "mid"})
+    variants.append({"name": "positive_plain", "fact": None,
+                     "slice_steps": None, "insertion": "mid",
+                     "fact_in_prompt": True})
+    return variants
 
 
-def interpret_probe(found: dict[str, bool]) -> str:
+def slice_agent_cache(agent, keep_tokens: int):
+    """Copy of an AgentResult whose per-layer cache keeps only the
+    first ``keep_tokens`` sequence positions (prompt + kept latent
+    steps). The original agent is untouched."""
+    import dataclasses
+
+    cache = [(k[:, :, :keep_tokens, :], v[:, :, :keep_tokens, :])
+             for k, v in agent.cache]
+    return dataclasses.replace(agent, cache=cache)
+
+
+def _segment_norm(tensor, start: int, end: int) -> float | None:
+    """Mean per-position vector norm over sequence [start, end),
+    averaged over batch and kv heads; None for an empty segment."""
+    if end <= start:
+        return None
+    if hasattr(tensor, "detach"):
+        arr = tensor.detach().float().cpu().numpy()
+    else:
+        arr = np.asarray(tensor, dtype=np.float64)
+    seg = arr[:, :, start:end, :]
+    return float(np.linalg.norm(seg, axis=-1).mean())
+
+
+def cache_segment_norms(agent) -> dict:
+    """Key/value norm statistics for the prompt segment vs the latent
+    segment of one agent cache, averaged over layers. Explanatory
+    data for the damage curve: latent positions whose keys/values sit
+    far outside the prompt distribution can hijack attention."""
+    prompt_end = int(agent.prompt_tokens)
+    total = int(agent.cache[0][0].shape[2])
+    out = {"prompt_tokens": prompt_end, "cache_tokens": total,
+           "latent_tokens": total - prompt_end}
+    for label, idx in (("key", 0), ("value", 1)):
+        for seg, (a, b) in (("prompt", (0, prompt_end)),
+                            ("latent", (prompt_end, total))):
+            vals = [_segment_norm(layer[idx], a, b)
+                    for layer in agent.cache]
+            vals = [v for v in vals if v is not None]
+            out[f"{label}_{seg}_norm_mean"] = (
+                float(np.mean(vals)) if vals else None)
+    return out
+
+
+def interpret_curve(found: dict[str, bool]) -> dict:
+    """First step where the fact vanishes, damage shape, and the
+    prompt-only-after-latent verdict, with the remedy each implies."""
     if found.get("no_cache"):
-        return ("probe_leaks: the true fact appeared with no cache, "
-                "so recall elsewhere proves nothing")
+        return {"verdict": "probe_leaks: the true fact appeared with "
+                           "no cache, so recall elsewhere proves nothing"}
     if not found.get("positive_plain"):
-        return ("prefill_or_model: fact in the summarizer prompt did "
-                "not surface; cache condition proves nothing")
-    if found.get("latent_full"):
-        return ("production_path_transfers: full latent cache with "
-                "default inv_freq relocation recalled the fact")
-    return ("latent_cache_still_unreadable: prompt-only cache "
-            "transferred in v12 but the full latent cache does not; "
-            "latent positions are the remaining suspect")
+        return {"verdict": "prefill_or_model: fact in the summarizer "
+                           "prompt did not surface; curve proves nothing"}
+    curve = {int(name.split("_")[1]): hit
+             for name, hit in found.items()
+             if name.startswith("steps_")}
+    steps = sorted(curve)
+    first_miss = next((n for n in steps if not curve[n]), None)
+    prompt_after = bool(found.get("prompt_only_after_latent"))
+    if first_miss is None:
+        shape = "no_damage: fact survives every latent step count"
+        remedy = ("latent cache is readable; v13 failure needs "
+                  "another explanation (multi-agent scale?)")
+    elif first_miss == steps[0]:
+        shape = "prompt_segment_broken: even step 0 misses"
+        remedy = "recheck relocation/framing before blaming latent"
+    elif first_miss == 1:
+        shape = "immediate: a single latent position breaks recall"
+        remedy = ("normalize latent keys/values into the prompt "
+                  "distribution, or carry prompt cache only and "
+                  "inject latent results another way")
+    else:
+        shape = (f"gradual: fact survives up to "
+                 f"{steps[steps.index(first_miss) - 1]} steps, "
+                 f"gone at {first_miss}")
+        remedy = ("cap latent steps below the break point, or "
+                  "normalize latent keys/values")
+    return {
+        "verdict": shape,
+        "first_miss_step": first_miss,
+        "curve": {str(n): curve[n] for n in steps},
+        "prompt_only_after_latent_hit": prompt_after,
+        "prompt_segment_intact": prompt_after,
+        "remedy": remedy,
+    }
 
 
 def code_continuation_quality(text: str) -> dict:
@@ -249,7 +344,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v13-production-latent",
+    results: dict = {"version": "v14-latent-curve",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -311,17 +406,26 @@ def main() -> int:
         "output_head": sanity.text[:500],
     }
 
-    # Production KV probe: identical question, forced answer prefill,
-    # and greedy decoding; only where the fact lives differs.
+    # Latent-step damage curve: one fact agent runs the full latent
+    # trajectory; each condition slices its cache to prompt + N
+    # latent positions from that same trajectory. Step 0 is a
+    # separate prompt-only run; prompt_only_after_latent cuts the
+    # full agent's cache back to the prompt segment.
+    full_agent = engine.run_agent(
+        secret_prompt(SECRET), latent_steps=args.latent_steps)
+    prompt_agent = engine.run_agent(
+        secret_prompt(SECRET), latent_steps=0)
+    segment_norms = cache_segment_norms(full_agent)
     variants = {}
     for spec in probe_variants(args.latent_steps):
         agent = None
         agent_cache_tokens = 0
         if spec["fact"] is not None:
-            agent = engine.run_agent(
-                secret_prompt(spec["fact"]),
-                latent_steps=spec["latent_steps"],
-            )
+            if spec["name"] == "steps_0":
+                agent = prompt_agent
+            else:
+                keep = full_agent.prompt_tokens + spec["slice_steps"]
+                agent = slice_agent_cache(full_agent, keep)
             agent_cache_tokens = int(agent.cache[0][0].shape[2])
         tail = POSITIVE_TAIL if spec.get("fact_in_prompt") else PROBE_TAIL
         probe = engine.run_summarizer(
@@ -340,7 +444,8 @@ def main() -> int:
             "fact": spec["fact"],
             "fact_in_prompt": bool(spec.get("fact_in_prompt")),
             "insertion": spec["insertion"],
-            "latent_steps": spec["latent_steps"],
+            "slice_steps": spec["slice_steps"],
+            "after_latent": bool(spec.get("after_latent")),
             "agent_cache_tokens": agent_cache_tokens,
             "summarizer_cache_tokens": probe.cache_tokens,
             "secret_in_output": SECRET in probe.text,
@@ -350,45 +455,23 @@ def main() -> int:
         }
     found = {name: v["secret_in_output"] for name, v in variants.items()}
     controls_clean = not found["no_cache"]
-    results["gates"]["kv_latent_production"] = {
+    interpretation = interpret_curve(found)
+    results["gates"]["kv_latent_curve"] = {
+        # The curve is diagnostic: the gate proves the probe itself
+        # is honest (controls clean, positive surfaces, prompt-only
+        # cache transfers as in v12). Where the fact vanishes along
+        # the curve is the measurement, recorded in interpretation.
         "pass": bool(
             controls_clean
             and found["positive_plain"]
-            and found["latent_full"]
+            and found["steps_0"]
+            and found["prompt_only_after_latent"]
         ),
         "answer_prefill": ANSWER_PREFILL,
         "variants": variants,
         "controls_clean": controls_clean,
-        "interpretation": interpret_probe(found),
-    }
-
-    # Multi-agent production path: every focus agent's latent cache
-    # concatenated into one summarizer with default inv_freq
-    # relocation, writing solve(n) from the code-fence prefill.
-    multi_tail = (
-        f"{PARENT}\nWrite an improved complete program. "
-        "Reply with only the code in one python block."
-    )
-    multi_started = time.perf_counter()
-    multi = engine.run_summarizer(
-        PROBLEM, agents, multi_tail, SwarmType.REFINEMENT,
-        max_new_tokens=512, seed=0, no_think=True,
-        assistant_prefill=CODE_PREFILL,
-    )
-    multi_quality = code_continuation_quality(multi.text)
-    program = extract_program(CODE_PREFILL, multi.text)
-    results["gates"]["multi_agent_summarizer"] = {
-        **multi_quality,
-        "agents": len(agents),
-        "agent_cache_tokens_total": int(
-            sum(a.cache[0][0].shape[2] for a in agents)),
-        "summarizer_cache_tokens": multi.cache_tokens,
-        "new_tokens": multi.new_tokens,
-        "seconds": multi.seconds,
-        "wall_seconds": time.perf_counter() - multi_started,
-        "output_head": multi.text[:500],
-        "program": program[:4000],
-        "evaluator": evaluate_packing(program),
+        "cache_segment_norms": segment_norms,
+        "interpretation": interpretation,
     }
 
     # Measured budget.
