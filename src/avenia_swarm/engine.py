@@ -181,7 +181,11 @@ class LatentEngine:
     NO_THINK_PREFILL = "<think>\n\n</think>\n\n"
 
     def _summarizer_frame(
-        self, problem: str, tail_prompt: str, no_think: bool = False
+        self,
+        problem: str,
+        tail_prompt: str,
+        no_think: bool = False,
+        assistant_prefill: str = "",
     ) -> tuple[str, str]:
         """Split a chat-framed summarizer prompt around the agent caches.
 
@@ -190,6 +194,10 @@ class LatentEngine:
         user turn, and opens the assistant turn for decoding. With
         ``no_think`` the assistant turn opens with a prefilled empty
         think block so decoding starts at the answer itself.
+        ``assistant_prefill`` (pilot v11) forces the answer's opening
+        words after the think block: v10's 16-token probe was spent on
+        answer preamble in every condition, so the forced opening makes
+        the generated tokens carry the measured content directly.
         """
         framed = self._chat_text(problem)
         marker = "<|im_end|>"
@@ -198,6 +206,7 @@ class LatentEngine:
             tail = f"\n{tail_prompt}{marker}\n<|im_start|>assistant\n"
             if no_think:
                 tail += self.NO_THINK_PREFILL
+            tail += assistant_prefill
             return head, tail
         return problem, tail_prompt
 
@@ -254,6 +263,7 @@ class LatentEngine:
         seed: int = 0,
         temperature: float | None = None,
         no_think: bool = False,
+        assistant_prefill: str = "",
     ) -> SummarizerResult:
         """Concatenate problem cache + relocated agent caches, prefill the
         tail (parent programs + instruction), then decode one program."""
@@ -262,7 +272,8 @@ class LatentEngine:
         started = time.perf_counter()
         max_new = max_new_tokens or self.config.summarizer_max_new_tokens
         head_text, tail_text = self._summarizer_frame(
-            problem, tail_prompt, no_think=no_think
+            problem, tail_prompt, no_think=no_think,
+            assistant_prefill=assistant_prefill,
         )
         with torch.no_grad():
             problem_ids = self._encode(head_text)

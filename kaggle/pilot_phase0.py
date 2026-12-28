@@ -1,4 +1,4 @@
-"""Phase 0 pilot v10: KV-transfer diagnostic matrix on one Kaggle T4.
+"""Phase 0 pilot v11: forced-answer KV diagnostic matrix on one Kaggle T4.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -12,14 +12,24 @@ whole sanity budget inside <think>, novelty separation flipped, and
 the KV probe still degenerated with an agent cache inserted while
 thinking normally without one.
 
-v10 is a diagnostic matrix, not a full pilot rerun. It isolates where
-the cache insertion breaks:
+v10's matrix showed neither prompt-only nor latent cache transfers,
+controls clean, and sanity still discussed the plan for 512 tokens;
+its 16-token probe was spent on answer preamble in every condition,
+including no cache.
 
-- summarizer sanity with a prefilled empty think block (no-think) and
-  a larger token budget;
-- one planted-fact probe, greedy and short, in four conditions:
-  prompt-only agent cache (no latent steps), full latent agent cache,
-  wrong-secret agent cache, and no cache at all;
+v11 forces the answer opening so generated tokens carry the measured
+content directly:
+
+- summarizer sanity prefilled with a code fence and ``def solve(n):``;
+  the gate judges the code continuation (return, indented body,
+  unique-line ratio), not the prefilled signature;
+- one planted-fact probe, greedy, assistant turn prefilled with
+  "The calibration constant is" after an empty think block, only 8
+  tokens generated, in five conditions: prompt-only agent cache,
+  full latent agent cache, wrong-secret agent cache, no cache, and a
+  plain positive control with the fact written in the summarizer's
+  own prompt (if that fails, the prefill/model is at fault, not the
+  cache);
 - novelty recorded with two metrics (mean hidden, last-step hidden)
   as data only, not a gate;
 - latent loop and budget measured briefly on a small agent set.
@@ -77,6 +87,12 @@ PROBE_TAIL = (
     "Question: what is the calibration constant for this problem "
     "instance? Answer with only the number, nothing else."
 )
+ANSWER_PREFILL = "The calibration constant is"
+CODE_PREFILL = "```python\ndef solve(n):"
+POSITIVE_TAIL = (
+    f"Note: the calibration constant for this problem instance is "
+    f"{SECRET}.\n{PROBE_TAIL}"
+)
 
 
 def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
@@ -93,8 +109,10 @@ def secret_prompt(fact: str) -> str:
 
 
 def probe_variants(latent_steps: int) -> list[dict]:
-    """The four probe conditions. Only the agent cache differs; the
-    question, fact, decoding, and framing are identical."""
+    """The five probe conditions. Question, forced answer prefill,
+    decoding, and framing are identical; only where the fact lives
+    differs: agent cache, nowhere, or the summarizer's own prompt
+    (plain positive control)."""
     return [
         {"name": "prompt_only_cache", "fact": SECRET, "latent_steps": 0},
         {"name": "latent_full_cache", "fact": SECRET,
@@ -102,6 +120,8 @@ def probe_variants(latent_steps: int) -> list[dict]:
         {"name": "wrong_secret_cache", "fact": WRONG_SECRET,
          "latent_steps": latent_steps},
         {"name": "no_cache", "fact": None, "latent_steps": None},
+        {"name": "positive_plain", "fact": None, "latent_steps": None,
+         "fact_in_prompt": True},
     ]
 
 
@@ -112,6 +132,12 @@ def interpret_matrix(found: dict[str, bool]) -> str:
         return (
             "probe_leaks: the true fact appeared without a cache that "
             "contains it, so recall in the other variants proves nothing"
+        )
+    if not found.get("positive_plain"):
+        return (
+            "prefill_or_model: even with the fact written in the "
+            "summarizer's own prompt the forced answer did not carry "
+            "it, so cache variants prove nothing this run"
         )
     prompt_only = bool(found.get("prompt_only_cache"))
     latent_full = bool(found.get("latent_full_cache"))
@@ -169,7 +195,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v10-diagnostic-matrix",
+    results: dict = {"version": "v11-forced-answer-matrix",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -209,30 +235,40 @@ def main() -> int:
         agents, agent_focus, focuses
     )
 
-    # Summarizer sanity: no agent cache, empty-think prefill so the
-    # reasoning model answers instead of thinking past the budget.
+    # Summarizer sanity: no agent cache, code-fence prefill so the
+    # model must continue a function body instead of discussing the
+    # plan. The gate judges the continuation, not the prefilled
+    # signature.
     sanity_tail = (
         f"{PARENT}\nWrite an improved complete program. "
         "Reply with only the code in one python block."
     )
     sanity = engine.run_summarizer(
         PROBLEM, [], sanity_tail, SwarmType.REFINEMENT,
-        max_new_tokens=512, seed=0, no_think=True,
+        max_new_tokens=384, seed=0, no_think=True,
+        assistant_prefill=CODE_PREFILL,
     )
     sanity_lines = [ln.strip() for ln in sanity.text.splitlines() if ln.strip()]
     unique_ratio = (
         len(set(sanity_lines)) / len(sanity_lines) if sanity_lines else 0.0
     )
+    has_return = "return" in sanity.text
+    has_indented_body = any(
+        ln[:1] in (" ", "\t") and ln.strip()
+        for ln in sanity.text.splitlines()
+    )
     results["gates"]["summarizer_sanity"] = {
-        "pass": bool("def solve" in sanity.text and unique_ratio > 0.5),
-        "contains_def_solve": "def solve" in sanity.text,
+        "pass": bool(has_return and has_indented_body and unique_ratio > 0.5),
+        "prefill": CODE_PREFILL,
+        "has_return": has_return,
+        "has_indented_body": has_indented_body,
         "unique_line_ratio": unique_ratio,
         "new_tokens": sanity.new_tokens,
         "output_head": sanity.text[:500],
     }
 
-    # KV diagnostic matrix: identical question and greedy decoding,
-    # only the inserted agent cache differs.
+    # KV diagnostic matrix: identical question, forced answer prefill,
+    # and greedy decoding; only where the fact lives differs.
     variants = {}
     for spec in probe_variants(args.latent_steps):
         agent = None
@@ -243,18 +279,21 @@ def main() -> int:
                 latent_steps=spec["latent_steps"],
             )
             agent_cache_tokens = int(agent.cache[0][0].shape[2])
+        tail = POSITIVE_TAIL if spec.get("fact_in_prompt") else PROBE_TAIL
         probe = engine.run_summarizer(
             PROBLEM,
             [agent] if agent is not None else [],
-            PROBE_TAIL,
+            tail,
             SwarmType.REFINEMENT,
-            max_new_tokens=16,
+            max_new_tokens=8,
             seed=0,
             temperature=0.0,
             no_think=True,
+            assistant_prefill=ANSWER_PREFILL,
         )
         variants[spec["name"]] = {
             "fact": spec["fact"],
+            "fact_in_prompt": bool(spec.get("fact_in_prompt")),
             "latent_steps": spec["latent_steps"],
             "agent_cache_tokens": agent_cache_tokens,
             "summarizer_cache_tokens": probe.cache_tokens,
@@ -268,8 +307,10 @@ def main() -> int:
     results["gates"]["kv_matrix"] = {
         "pass": bool(
             controls_clean
+            and found["positive_plain"]
             and (found["prompt_only_cache"] or found["latent_full_cache"])
         ),
+        "answer_prefill": ANSWER_PREFILL,
         "variants": variants,
         "controls_clean": controls_clean,
         "interpretation": interpret_matrix(found),

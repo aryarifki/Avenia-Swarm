@@ -64,6 +64,30 @@ class TestFraming(unittest.TestCase):
             )
         )
 
+    def test_answer_prefill_forces_opening_after_empty_think(self):
+        # v11: probe budget was spent on preamble; the assistant turn
+        # must end with the forced answer opening, think already closed.
+        engine = make_engine(FakeTokenizer())
+        _, tail = engine._summarizer_frame(
+            "PROBLEM", "TAIL", no_think=True,
+            assistant_prefill="The calibration constant is",
+        )
+        self.assertTrue(
+            tail.endswith(
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                "The calibration constant is"
+            )
+        )
+
+    def test_code_prefill_opens_function_body(self):
+        engine = make_engine(FakeTokenizer())
+        _, tail = engine._summarizer_frame(
+            "PROBLEM", "TAIL", no_think=True,
+            assistant_prefill="```python\ndef solve(n):",
+        )
+        self.assertTrue(tail.endswith("```python\ndef solve(n):"))
+        self.assertIn("</think>", tail)
+
     def test_default_frame_has_no_think_prefill(self):
         engine = make_engine(FakeTokenizer())
         _, tail = engine._summarizer_frame("PROBLEM", "TAIL")
