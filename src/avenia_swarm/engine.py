@@ -167,20 +167,29 @@ class LatentEngine:
     def _relocate(self, keys, delta: int, inv_freq=None):
         """Rotate cached keys by delta positions (torch twin of
         latent_math.relocate_keys, whose identity is unit-tested).
-        ``inv_freq`` overrides the config-derived frequencies with
-        the model's own buffer (pilot v12 diagnostic)."""
-        import torch
 
+        Pilot v12 proved the root cause of the v8-v11 KV failures:
+        config rope_theta read 10000 while the model's own rotary
+        buffer encodes theta ~1,000,000, so keys rotated by config
+        frequencies were unreadable. Relocation therefore always
+        uses the model's own inv_freq buffer by default; an explicit
+        ``inv_freq`` argument still overrides for diagnostics. If
+        the buffer is unavailable this fails loudly instead of
+        silently falling back to a config theta."""
         if delta == 0:
             return keys
-        head_dim = keys.shape[-1]
         if inv_freq is None:
-            inv_freq = 1.0 / (
-                self.rope_theta
-                ** (torch.arange(0, head_dim, 2, device=keys.device, dtype=torch.float32) / head_dim)
+            inv_freq = self.model_inv_freq()
+        if inv_freq is None:
+            raise RuntimeError(
+                "model inv_freq buffer unavailable; refusing to "
+                "relocate KV cache keys with config rope_theta "
+                "(pilot v12: config theta was 100x off the model)"
             )
-        else:
-            inv_freq = inv_freq.to(device=keys.device, dtype=torch.float32)
+        import torch
+
+        head_dim = keys.shape[-1]
+        inv_freq = inv_freq.to(device=keys.device, dtype=torch.float32)
         angles = delta * inv_freq
         emb = torch.cat([angles, angles], dim=-1)
         cos = emb.cos().to(keys.dtype)
@@ -303,20 +312,19 @@ class LatentEngine:
         """Concatenate problem cache + relocated agent caches, prefill the
         tail (parent programs + instruction), then decode one program.
 
-        ``insertion`` (pilot v12 dissection of insertion_breaks_it):
-        - "mid": baseline, agent caches spliced after the problem
-          inside the user turn, keys relocated by the head length
-          using config rope_theta;
-        - "mid_no_relocate": same splice, offset zero;
-        - "mid_model_inv_freq": same splice and delta, but rotation
-          uses the model's own inv_freq buffer;
+        ``insertion``:
+        - "mid": production path, agent caches spliced after the
+          problem inside the user turn, keys relocated by the
+          running offset with the model's own inv_freq buffer
+          (pilot v12 root-cause fix, default since v13);
+        - "mid_no_relocate": same splice, offset zero (diagnostic);
         - "prefix": agent caches first at their original positions,
-          head prefilled on top at continuing position_ids.
+          head prefilled on top at continuing position_ids
+          (diagnostic).
         Tail and decode position_ids always continue after
         head + inserted cache (audited correct in v11 code).
         """
-        if insertion not in ("mid", "mid_no_relocate",
-                             "mid_model_inv_freq", "prefix"):
+        if insertion not in ("mid", "mid_no_relocate", "prefix"):
             raise ValueError(f"unknown insertion mode {insertion!r}")
         import torch
 
@@ -354,13 +362,11 @@ class LatentEngine:
                 out = self.model.model(input_ids=problem_ids, use_cache=True)
                 layers = self._cache_to_layers(out.past_key_values)
                 offset = int(problem_ids.shape[1])
-                inv = (self.model_inv_freq()
-                       if insertion == "mid_model_inv_freq" else None)
                 for agent in agents:
                     delta = 0 if insertion == "mid_no_relocate" else offset
                     layers = [
                         (torch.cat(
-                            [keys, self._relocate(a_keys, delta, inv_freq=inv)],
+                            [keys, self._relocate(a_keys, delta)],
                             dim=2),
                          torch.cat([values, a_values], dim=2))
                         for (keys, values), (a_keys, a_values)

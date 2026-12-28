@@ -104,6 +104,19 @@ class TestInsertionModes(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.run_summarizer("P", [], "T", None, insertion="sideways")
 
+    def test_relocation_fails_loudly_without_model_inv_freq(self):
+        # v13: relocation defaults to the model inv_freq buffer and
+        # must never silently fall back to config rope_theta (v12:
+        # config theta 10000 vs model theta ~1,000,000).
+        engine = make_engine(FakeTokenizer())
+        engine.model = SimpleNamespace(
+            config=SimpleNamespace(rope_theta=10000.0), model=None)
+        with self.assertRaises(RuntimeError):
+            engine._relocate(object(), delta=10)
+        # Zero delta is identity and needs no frequencies.
+        sentinel = object()
+        self.assertIs(engine._relocate(sentinel, delta=0), sentinel)
+
     def test_rope_audit_without_model_buffer(self):
         engine = make_engine(FakeTokenizer())
         engine.model = SimpleNamespace(

@@ -1,4 +1,4 @@
-"""Phase 0 pilot v12: cache-insertion dissection on one Kaggle T4.
+"""Phase 0 pilot v13: production latent path on one Kaggle T4.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -17,22 +17,24 @@ controls clean, and sanity still discussed the plan for 512 tokens;
 its 16-token probe was spent on answer preamble in every condition,
 including no cache.
 
-v11 forces the answer opening so generated tokens carry the measured
-content directly:
+v12 found the root cause: config rope_theta read 10000 while the
+model's own rotary buffer encodes theta ~1,000,000, so relocated
+keys were rotated by wrong angles. Relocating with the model's
+inv_freq buffer transferred the planted fact exactly, and every
+gate passed for the first time.
 
-- summarizer sanity prefilled with a code fence and ``def solve(n):``;
-  the gate judges the code continuation (return, indented body,
-  unique-line ratio), not the prefilled signature;
-- one planted-fact probe, greedy, assistant turn prefilled with
-  "The calibration constant is" after an empty think block, only 8
-  tokens generated, in five conditions: prompt-only agent cache,
-  full latent agent cache, wrong-secret agent cache, no cache, and a
-  plain positive control with the fact written in the summarizer's
-  own prompt (if that fails, the prefill/model is at fault, not the
-  cache);
-- novelty recorded with two metrics (mean hidden, last-step hidden)
-  as data only, not a gate;
-- latent loop and budget measured briefly on a small agent set.
+v13 is the bridge to the production path:
+
+- engine relocation uses the model inv_freq buffer by default and
+  fails loudly if it is unavailable (no config-theta fallback);
+- one full latent agent (prompt + 40 latent steps) carrying the
+  planted fact, spliced mid-turn with the new default relocation,
+  forced-answer probe, plus no-cache and plain-positive controls;
+- all focus agents (12 = 3 focuses x 4) run latent, their caches
+  concatenated into one summarizer that writes solve(n) from a
+  code-fence prefill; gate judges code continuation, and a small
+  circle-packing evaluator scores the result as data, not a gate;
+- sanity, latent loop, budget as before; novelty data only.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -109,21 +111,13 @@ def secret_prompt(fact: str) -> str:
 
 
 def probe_variants(latent_steps: int) -> list[dict]:
-    """v12 insertion dissection. Prompt-only agent cache in every
-    cache condition so latent positions cannot confound; only the
-    insertion mechanics differ. Tail position_ids already continue
-    after head + inserted cache in the v11 code (audited), so the
-    fourth cache condition instead relocates with the model's own
-    inv_freq buffer: v11 relocation read rope_theta from config
-    with a silent 10000.0 default, never verified."""
-    base = {"fact": SECRET, "latent_steps": 0}
+    """v13 production probe: one full latent agent carrying the
+    fact, spliced mid-turn with the engine's default relocation
+    (model inv_freq since v13), plus the two controls that prove
+    the probe itself is honest."""
     return [
-        {"name": "baseline_mid", **base, "insertion": "mid"},
-        {"name": "mid_no_relocate", **base,
-         "insertion": "mid_no_relocate"},
-        {"name": "prefix", **base, "insertion": "prefix"},
-        {"name": "mid_model_inv_freq", **base,
-         "insertion": "mid_model_inv_freq"},
+        {"name": "latent_full", "fact": SECRET,
+         "latent_steps": latent_steps, "insertion": "mid"},
         {"name": "no_cache", "fact": None, "latent_steps": None,
          "insertion": "mid"},
         {"name": "positive_plain", "fact": None, "latent_steps": None,
@@ -131,35 +125,95 @@ def probe_variants(latent_steps: int) -> list[dict]:
     ]
 
 
-CACHE_CONDITIONS = ("baseline_mid", "mid_no_relocate", "prefix",
-                    "mid_model_inv_freq")
-
-CAUSE = {
-    "baseline_mid": "baseline transfers this run; v11 failure was "
-                    "not insertion mechanics",
-    "mid_no_relocate": "relocation itself breaks it: unrelocated "
-                       "keys transfer, rotated keys do not",
-    "prefix": "mid-turn splice breaks it: cache as prefix "
-              "transfers, spliced inside the user turn does not",
-    "mid_model_inv_freq": "config rope_theta was wrong: rotating "
-                          "with the model inv_freq transfers",
-}
-
-
-def interpret_matrix(found: dict[str, bool]) -> str:
+def interpret_probe(found: dict[str, bool]) -> str:
     if found.get("no_cache"):
         return ("probe_leaks: the true fact appeared with no cache, "
                 "so recall elsewhere proves nothing")
     if not found.get("positive_plain"):
         return ("prefill_or_model: fact in the summarizer prompt did "
-                "not surface; cache conditions prove nothing")
-    hits = [n for n in CACHE_CONDITIONS if found.get(n)]
-    if not hits:
-        return ("insertion_still_breaks_it: no insertion variant "
-                "transfers; dissect relocation formula / cache "
-                "representation line by line")
-    return "first_hit=" + hits[0] + ": " + CAUSE[hits[0]] + (
-        "; also hits: " + ", ".join(hits[1:]) if len(hits) > 1 else "")
+                "not surface; cache condition proves nothing")
+    if found.get("latent_full"):
+        return ("production_path_transfers: full latent cache with "
+                "default inv_freq relocation recalled the fact")
+    return ("latent_cache_still_unreadable: prompt-only cache "
+            "transferred in v12 but the full latent cache does not; "
+            "latent positions are the remaining suspect")
+
+
+def code_continuation_quality(text: str) -> dict:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    unique_ratio = len(set(lines)) / len(lines) if lines else 0.0
+    has_return = "return" in text
+    has_indented_body = any(
+        ln[:1] in (" ", "\t") and ln.strip()
+        for ln in text.splitlines()
+    )
+    return {
+        "pass": bool(has_return and has_indented_body
+                     and unique_ratio > 0.5),
+        "has_return": has_return,
+        "has_indented_body": has_indented_body,
+        "unique_line_ratio": unique_ratio,
+    }
+
+
+def extract_program(prefill: str, continuation: str) -> str:
+    """Program text from the code-fence prefill plus continuation,
+    cut at the closing fence if the model emitted one."""
+    text = prefill + continuation
+    if text.startswith("```python"):
+        text = text[len("```python"):]
+    fence = text.find("```")
+    if fence != -1:
+        text = text[:fence]
+    return text.strip() + "\n"
+
+
+def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
+    """Deterministic circle-packing evaluator, recorded as data.
+
+    solve(n) must return n (x, y, r) equal circles inside the unit
+    square, pairwise non-overlapping; score is the sum of radii.
+    Any failure is reported, never raised into the pilot."""
+    import math
+
+    namespace: dict = {}
+    try:
+        exec(compile(source, "<summarizer>", "exec"), namespace)
+        solve = namespace["solve"]
+    except Exception as exc:  # noqa: BLE001 - evaluator reports, not raises
+        return {"valid": False, "stage": "load",
+                "error": f"{type(exc).__name__}: {exc}"}
+    scores = {}
+    for n in ns:
+        try:
+            circles = [(float(x), float(y), float(r))
+                       for x, y, r in solve(n)]
+        except Exception as exc:  # noqa: BLE001
+            return {"valid": False, "stage": f"solve({n})",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "scores": scores}
+        if len(circles) != n:
+            return {"valid": False, "stage": f"solve({n})",
+                    "error": f"returned {len(circles)} circles",
+                    "scores": scores}
+        radii = [r for _, _, r in circles]
+        if max(radii) - min(radii) > 1e-6:
+            return {"valid": False, "stage": f"solve({n})",
+                    "error": "radii not equal", "scores": scores}
+        for x, y, r in circles:
+            if r <= 0 or x - r < -1e-9 or x + r > 1 + 1e-9 \
+                    or y - r < -1e-9 or y + r > 1 + 1e-9:
+                return {"valid": False, "stage": f"solve({n})",
+                        "error": "circle outside unit square",
+                        "scores": scores}
+        for (x1, y1, r1), (x2, y2, r2) in itertools.combinations(circles, 2):
+            if math.hypot(x1 - x2, y1 - y2) < r1 + r2 - 1e-9:
+                return {"valid": False, "stage": f"solve({n})",
+                        "error": "circles overlap", "scores": scores}
+        scores[str(n)] = sum(radii)
+    return {"valid": True, "scores": scores,
+            "score_n10": scores.get("10")}
 
 
 def novelty_metrics(agents, agent_focus, focuses) -> dict:
@@ -187,7 +241,7 @@ def novelty_metrics(agents, agent_focus, focuses) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default="pilot_phase0_results.json")
-    parser.add_argument("--agents-per-focus", type=int, default=2)
+    parser.add_argument("--agents-per-focus", type=int, default=4)
     parser.add_argument("--latent-steps", type=int, default=40)
     args = parser.parse_args()
 
@@ -195,7 +249,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v12-insertion-dissection",
+    results: dict = {"version": "v13-production-latent",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -249,26 +303,15 @@ def main() -> int:
         max_new_tokens=384, seed=0, no_think=True,
         assistant_prefill=CODE_PREFILL,
     )
-    sanity_lines = [ln.strip() for ln in sanity.text.splitlines() if ln.strip()]
-    unique_ratio = (
-        len(set(sanity_lines)) / len(sanity_lines) if sanity_lines else 0.0
-    )
-    has_return = "return" in sanity.text
-    has_indented_body = any(
-        ln[:1] in (" ", "\t") and ln.strip()
-        for ln in sanity.text.splitlines()
-    )
+    sanity_quality = code_continuation_quality(sanity.text)
     results["gates"]["summarizer_sanity"] = {
-        "pass": bool(has_return and has_indented_body and unique_ratio > 0.5),
+        **sanity_quality,
         "prefill": CODE_PREFILL,
-        "has_return": has_return,
-        "has_indented_body": has_indented_body,
-        "unique_line_ratio": unique_ratio,
         "new_tokens": sanity.new_tokens,
         "output_head": sanity.text[:500],
     }
 
-    # KV diagnostic matrix: identical question, forced answer prefill,
+    # Production KV probe: identical question, forced answer prefill,
     # and greedy decoding; only where the fact lives differs.
     variants = {}
     for spec in probe_variants(args.latent_steps):
@@ -307,16 +350,45 @@ def main() -> int:
         }
     found = {name: v["secret_in_output"] for name, v in variants.items()}
     controls_clean = not found["no_cache"]
-    results["gates"]["kv_matrix"] = {
+    results["gates"]["kv_latent_production"] = {
         "pass": bool(
             controls_clean
             and found["positive_plain"]
-            and any(found[n] for n in CACHE_CONDITIONS)
+            and found["latent_full"]
         ),
         "answer_prefill": ANSWER_PREFILL,
         "variants": variants,
         "controls_clean": controls_clean,
-        "interpretation": interpret_matrix(found),
+        "interpretation": interpret_probe(found),
+    }
+
+    # Multi-agent production path: every focus agent's latent cache
+    # concatenated into one summarizer with default inv_freq
+    # relocation, writing solve(n) from the code-fence prefill.
+    multi_tail = (
+        f"{PARENT}\nWrite an improved complete program. "
+        "Reply with only the code in one python block."
+    )
+    multi_started = time.perf_counter()
+    multi = engine.run_summarizer(
+        PROBLEM, agents, multi_tail, SwarmType.REFINEMENT,
+        max_new_tokens=512, seed=0, no_think=True,
+        assistant_prefill=CODE_PREFILL,
+    )
+    multi_quality = code_continuation_quality(multi.text)
+    program = extract_program(CODE_PREFILL, multi.text)
+    results["gates"]["multi_agent_summarizer"] = {
+        **multi_quality,
+        "agents": len(agents),
+        "agent_cache_tokens_total": int(
+            sum(a.cache[0][0].shape[2] for a in agents)),
+        "summarizer_cache_tokens": multi.cache_tokens,
+        "new_tokens": multi.new_tokens,
+        "seconds": multi.seconds,
+        "wall_seconds": time.perf_counter() - multi_started,
+        "output_head": multi.text[:500],
+        "program": program[:4000],
+        "evaluator": evaluate_packing(program),
     }
 
     # Measured budget.
