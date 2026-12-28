@@ -1,4 +1,4 @@
-"""Phase 0 pilot v14: latent-step damage curve on one Kaggle T4.
+"""Phase 0 pilot v15: production path at a 20-step latent cap.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -28,20 +28,23 @@ cache transferred (v12) but the full 40-step latent cache did not
 ("for7339520"), and the 12-agent concatenation degenerated. Latent
 positions are the remaining suspect.
 
-v14 measures the damage curve per latent step:
+v14 measured the damage curve: the planted fact survived 1/5/10/20
+latent steps and vanished at 40, the prompt segment stayed intact,
+and latent key/value norms looked healthy. The break point sits
+somewhere in 21-40, measured on one agent and one fact.
 
-- one fact agent runs 40 latent steps; its cache is sliced to
-  prompt + 0/1/5/10/20/40 latent positions from the same trajectory
-  (step 0 from a separate prompt-only run), each slice spliced
-  mid-turn with default inv_freq relocation, forced-answer probe;
-- prompt-only-after-latent: the full agent's cache cut back to the
-  prompt segment, proving whether running latent damages the prompt
-  segment or only the latent positions pollute attention;
-- no-cache and plain-positive controls as in v13;
-- per-segment key/value norm statistics (prompt vs latent) as
-  explanatory data for the curve;
-- sanity, latent loop, budget as before; novelty data only; the
-  multi-agent concatenation is not repeated until the curve is known.
+v15 tests the production path at the measured safe cap:
+
+- 12 focus agents (3 focuses x 4), each prompt + 20 latent steps,
+  all caches concatenated with default inv_freq relocation into
+  one summarizer that writes solve from the code-fence prefill
+  (512 tokens); gate is a sane code continuation, and the packing
+  evaluator scores the result as data against the naive parent;
+- break-point refinement in the same run: the fact agent's cache
+  sliced to prompt + 20/25/30/35/40 latent positions (20 and 40
+  are repeat anchors from v14), forced-answer probe, plus
+  prompt-only-after-latent, no-cache, and plain-positive controls;
+- sanity, latent loop, budget as before; novelty data only.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -117,18 +120,18 @@ def secret_prompt(fact: str) -> str:
     )
 
 
-CURVE_STEPS = (0, 1, 5, 10, 20, 40)
+CURVE_STEPS = (20, 25, 30, 35, 40)
+CAP_STEPS = 20
 
 
 def probe_variants(latent_steps: int = 40) -> list[dict]:
-    """v14 damage curve: the fact agent's cache sliced to prompt +
-    N latent positions for N in CURVE_STEPS (capped at latent_steps),
+    """v15 break-point refinement: the fact agent's cache sliced to
+    prompt + N latent positions for N in CURVE_STEPS (20 and 40 are
+    repeat anchors from v14; 25/30/35 narrow the break point),
     the prompt-only-after-latent cut, plus the two controls.
 
     ``slice_steps`` is how many latent positions of the full agent's
-    cache are kept; step 0 runs a separate prompt-only agent so the
-    prompt-only-after-latent cut can prove the prompt segment itself
-    survived the latent run."""
+    cache are kept."""
     steps = [n for n in CURVE_STEPS if n <= latent_steps]
     if latent_steps not in steps:
         steps.append(latent_steps)
@@ -232,6 +235,41 @@ def interpret_curve(found: dict[str, bool]) -> dict:
         "prompt_only_after_latent_hit": prompt_after,
         "prompt_segment_intact": prompt_after,
         "remedy": remedy,
+    }
+
+
+def interpret_production(concat_pass: bool, evaluator: dict,
+                         curve: dict) -> dict:
+    """Production verdict for the 20-step cap: whether the 12-agent
+    concatenation wrote sane code, the narrowed break-point interval
+    from the combined v14+v15 curve, and whether cap 20 earns a
+    provisional default. One agent/one fact caveat stays attached."""
+    points = {int(k): bool(v) for k, v in curve.get("curve", {}).items()}
+    hits = [n for n, hit in sorted(points.items()) if hit]
+    misses = [n for n, hit in sorted(points.items()) if not hit]
+    last_hit = max(hits) if hits else None
+    first_miss = min(misses) if misses else None
+    if concat_pass:
+        verdict = (
+            f"cap{CAP_STEPS}_production_sane: 12-agent concatenation "
+            f"at {CAP_STEPS} latent steps wrote a sane solve"
+        )
+    else:
+        verdict = (
+            f"cap{CAP_STEPS}_production_degenerate: concatenation at "
+            f"{CAP_STEPS} latent steps still does not write sane code; "
+            "multi-agent scale itself is now a suspect"
+        )
+    return {
+        "verdict": verdict,
+        "concat_pass": bool(concat_pass),
+        "evaluator_valid": bool(evaluator.get("valid")),
+        "evaluator_score_n10": evaluator.get("score_n10"),
+        "break_point_interval": [last_hit, first_miss],
+        "cap20_provisional_default": bool(
+            concat_pass and points.get(CAP_STEPS)),
+        "caveat": ("break point measured on one agent and one fact; "
+                   "cap 20 is the measured safe bound, not universal"),
     }
 
 
@@ -344,7 +382,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v14-latent-curve",
+    results: dict = {"version": "v15-production-cap20",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -364,12 +402,13 @@ def main() -> int:
     # Latent loop sanity on a small agent set; novelty metrics recorded
     # alongside as data, not a gate.
     focuses = focuses_for(SwarmType.REFINEMENT)[:3]
-    agents, agent_focus = [], []
+    agents, agent_focus, agent_texts = [], [], []
     for focus in focuses:
         for prompt in agent_prompts(SwarmType.REFINEMENT, focus, args.agents_per_focus):
             text = f"{PROBLEM}\n\n{PARENT}\n{prompt.render()}\nThink about how to improve it."
             agents.append(engine.run_agent(text, latent_steps=args.latent_steps))
             agent_focus.append(focus)
+            agent_texts.append(text)
 
     all_norms = [n for a in agents for n in a.hidden_norms]
     results["gates"]["latent_loop"] = {
@@ -406,26 +445,52 @@ def main() -> int:
         "output_head": sanity.text[:500],
     }
 
-    # Latent-step damage curve: one fact agent runs the full latent
+    # Production concatenation at the measured safe cap: the same
+    # 12 focus agents rerun at CAP_STEPS latent steps, every cache
+    # concatenated into one summarizer writing solve. The packing
+    # evaluator scores the result as data, against the naive parent
+    # program evaluated the same way.
+    cap_agents = [engine.run_agent(text, latent_steps=CAP_STEPS)
+                  for text in agent_texts]
+    concat = engine.run_summarizer(
+        PROBLEM, cap_agents, sanity_tail, SwarmType.REFINEMENT,
+        max_new_tokens=512, seed=0, no_think=True,
+        assistant_prefill=CODE_PREFILL,
+    )
+    concat_quality = code_continuation_quality(concat.text)
+    program = extract_program(CODE_PREFILL, concat.text)
+    evaluator = evaluate_packing(program)
+    naive_source = extract_program(
+        "```python\n", PARENT.split("```python\n", 1)[1])
+    results["gates"]["multi_agent_cap20"] = {
+        **concat_quality,
+        "agents": len(cap_agents),
+        "cap_steps": CAP_STEPS,
+        "total_agent_cache_tokens": int(sum(
+            a.cache[0][0].shape[2] for a in cap_agents)),
+        "summarizer_cache_tokens": concat.cache_tokens,
+        "new_tokens": concat.new_tokens,
+        "seconds": concat.seconds,
+        "program_head": program[:2000],
+        "evaluator": evaluator,
+        "baseline_naive_evaluator": evaluate_packing(naive_source),
+    }
+
+    # Break-point refinement: one fact agent runs the full latent
     # trajectory; each condition slices its cache to prompt + N
-    # latent positions from that same trajectory. Step 0 is a
-    # separate prompt-only run; prompt_only_after_latent cuts the
-    # full agent's cache back to the prompt segment.
+    # latent positions from that same trajectory (20/40 repeat the
+    # v14 anchors). prompt_only_after_latent cuts the full agent's
+    # cache back to the prompt segment.
     full_agent = engine.run_agent(
         secret_prompt(SECRET), latent_steps=args.latent_steps)
-    prompt_agent = engine.run_agent(
-        secret_prompt(SECRET), latent_steps=0)
     segment_norms = cache_segment_norms(full_agent)
     variants = {}
     for spec in probe_variants(args.latent_steps):
         agent = None
         agent_cache_tokens = 0
         if spec["fact"] is not None:
-            if spec["name"] == "steps_0":
-                agent = prompt_agent
-            else:
-                keep = full_agent.prompt_tokens + spec["slice_steps"]
-                agent = slice_agent_cache(full_agent, keep)
+            keep = full_agent.prompt_tokens + spec["slice_steps"]
+            agent = slice_agent_cache(full_agent, keep)
             agent_cache_tokens = int(agent.cache[0][0].shape[2])
         tail = POSITIVE_TAIL if spec.get("fact_in_prompt") else PROBE_TAIL
         probe = engine.run_summarizer(
@@ -458,13 +523,12 @@ def main() -> int:
     interpretation = interpret_curve(found)
     results["gates"]["kv_latent_curve"] = {
         # The curve is diagnostic: the gate proves the probe itself
-        # is honest (controls clean, positive surfaces, prompt-only
-        # cache transfers as in v12). Where the fact vanishes along
-        # the curve is the measurement, recorded in interpretation.
+        # is honest (controls clean, positive surfaces, prompt
+        # segment transfers as in v12/v14). Where the fact vanishes
+        # along 20-40 is the measurement, in interpretation.
         "pass": bool(
             controls_clean
             and found["positive_plain"]
-            and found["steps_0"]
             and found["prompt_only_after_latent"]
         ),
         "answer_prefill": ANSWER_PREFILL,
@@ -473,6 +537,10 @@ def main() -> int:
         "cache_segment_norms": segment_norms,
         "interpretation": interpretation,
     }
+
+    results["measurements"]["production_interpretation"] = (
+        interpret_production(concat_quality["pass"], evaluator,
+                             interpretation))
 
     # Measured budget.
     results["measurements"]["peak_vram_gb"] = torch.cuda.max_memory_allocated() / 1e9

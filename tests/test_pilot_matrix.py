@@ -1,12 +1,14 @@
-"""v14 latent-step damage curve: probe variants, cache slicing,
-segment norms, curve interpretation, code-continuation quality, and
-the packing evaluator.
+"""v15 production cap: probe variants, cache slicing, segment
+norms, curve and production interpretation, code-continuation
+quality, and the packing evaluator.
 
 v12 proved config rope_theta (10000) was 100x off the model's own
 rotary buffer (theta ~1,000,000); relocating with the model inv_freq
 transferred the planted fact from a prompt-only cache. v13 showed
-the full 40-step latent cache still does not transfer. v14 slices
-one trajectory's cache per latent step to find where recall dies.
+the full 40-step latent cache still does not transfer and the
+12-agent concatenation degenerated. v14's curve: fact survives
+20 latent steps, gone at 40. v15 caps production at 20 and narrows
+the break point with 25/30/35 slices.
 """
 
 import importlib.util
@@ -29,26 +31,28 @@ class TestProbeVariants(unittest.TestCase):
         variants = pilot.probe_variants(latent_steps=40)
         self.assertEqual(
             [v["name"] for v in variants],
-            ["steps_0", "steps_1", "steps_5", "steps_10", "steps_20",
+            ["steps_20", "steps_25", "steps_30", "steps_35",
              "steps_40", "prompt_only_after_latent", "no_cache",
              "positive_plain"],
         )
-        self.assertEqual([v["slice_steps"] for v in variants[:6]],
-                         [0, 1, 5, 10, 20, 40])
+        self.assertEqual([v["slice_steps"] for v in variants[:5]],
+                         [20, 25, 30, 35, 40])
         self.assertTrue(all(v["fact"] == pilot.SECRET
-                            for v in variants[:7]))
-        self.assertTrue(variants[6]["after_latent"])
-        self.assertEqual(variants[6]["slice_steps"], 0)
-        self.assertIsNone(variants[7]["fact"])
-        self.assertTrue(variants[8]["fact_in_prompt"])
+                            for v in variants[:6]))
+        self.assertTrue(variants[5]["after_latent"])
+        self.assertEqual(variants[5]["slice_steps"], 0)
+        self.assertIsNone(variants[6]["fact"])
+        self.assertTrue(variants[7]["fact_in_prompt"])
+        self.assertEqual(pilot.CAP_STEPS, 20)
         self.assertIn(pilot.SECRET, pilot.POSITIVE_TAIL)
         self.assertEqual(pilot.ANSWER_PREFILL,
                          "The calibration constant is")
 
     def test_curve_caps_at_latent_steps(self):
-        names = [v["name"] for v in pilot.probe_variants(12)]
-        self.assertIn("steps_12", names)
-        self.assertNotIn("steps_20", names)
+        names = [v["name"] for v in pilot.probe_variants(32)]
+        self.assertIn("steps_30", names)
+        self.assertIn("steps_32", names)
+        self.assertNotIn("steps_35", names)
 
 
 import dataclasses
@@ -128,6 +132,28 @@ class TestInterpretCurve(unittest.TestCase):
         self.assertTrue(pilot.interpret_curve(self.found(
             {0: True}, positive=False))["verdict"].startswith(
                 "prefill_or_model"))
+
+
+class TestInterpretProduction(unittest.TestCase):
+    def test_cap20_sane_narrows_break_point(self):
+        curve = {"curve": {"20": True, "25": True, "30": False,
+                           "35": False, "40": False}}
+        result = pilot.interpret_production(
+            True, {"valid": True, "score_n10": 1.25}, curve)
+        self.assertTrue(result["verdict"].startswith(
+            "cap20_production_sane"))
+        self.assertEqual(result["break_point_interval"], [25, 30])
+        self.assertTrue(result["cap20_provisional_default"])
+        self.assertEqual(result["evaluator_score_n10"], 1.25)
+
+    def test_cap20_degenerate_not_default(self):
+        curve = {"curve": {"20": True, "40": False}}
+        result = pilot.interpret_production(
+            False, {"valid": False, "stage": "load"}, curve)
+        self.assertTrue(result["verdict"].startswith(
+            "cap20_production_degenerate"))
+        self.assertFalse(result["cap20_provisional_default"])
+        self.assertFalse(result["evaluator_valid"])
 
 
 class TestCodeQualityAndEvaluator(unittest.TestCase):
