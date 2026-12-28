@@ -1,4 +1,4 @@
-"""Phase 0 pilot v15: production path at a 20-step latent cap.
+"""Phase 0 pilot v16: agent-count curve at a 20-step latent cap.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -33,18 +33,30 @@ latent steps and vanished at 40, the prompt segment stayed intact,
 and latent key/value norms looked healthy. The break point sits
 somewhere in 21-40, measured on one agent and one fact.
 
-v15 tests the production path at the measured safe cap:
+v15 tested the production path at the measured safe cap: the
+12-agent concatenation at 20 steps wrote a continuation passing the
+quality criteria (unique-line ratio 0.791) but the program itself
+was syntactically invalid and the evaluator gave no score. The
+break point narrowed to 25-30 latent steps for one agent.
 
-- 12 focus agents (3 focuses x 4), each prompt + 20 latent steps,
-  all caches concatenated with default inv_freq relocation into
-  one summarizer that writes solve from the code-fence prefill
-  (512 tokens); gate is a sane code continuation, and the packing
-  evaluator scores the result as data against the naive parent;
-- break-point refinement in the same run: the fact agent's cache
-  sliced to prompt + 20/25/30/35/40 latent positions (20 and 40
-  are repeat anchors from v14), forced-answer probe, plus
-  prompt-only-after-latent, no-cache, and plain-positive controls;
-- sanity, latent loop, budget as before; novelty data only.
+v16 tests the accumulation hypothesis: damage tracks the total
+latent positions in the summarizer, so agent count spends the
+readability budget (12 agents x 20 steps = 240 latent positions):
+
+- agent-count curve 1/3/6/12, each agent prompt + 20 latent steps,
+  nested subsets of the same 12 focus agents (round-robin across
+  focuses, so only the count changes), caches concatenated with
+  default inv_freq relocation into one summarizer writing solve
+  from the code-fence prefill (512 tokens);
+- each point judged strictly: continuation quality, program
+  validity under the packing evaluator (load error verbatim),
+  sum-of-radii scores n=1/5/10/20 when valid; the largest agent
+  count whose program is valid is the headline result;
+- comparators: summarizer with no agent cache (sanity) and all
+  12 agents prompt-only (no latent positions), separating agent
+  count load from latent-position load;
+- sanity, latent loop, budget as before; novelty data only. The
+  fact probe is not repeated.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -273,6 +285,89 @@ def interpret_production(concat_pass: bool, evaluator: dict,
     }
 
 
+AGENT_CURVE_COUNTS = (1, 3, 6, 12)
+
+
+def nested_subset_order(agent_focus: list) -> list[int]:
+    """Round-robin agent order across focuses (first-seen focus
+    order), so nested subsets 1 subset 3 subset 6 subset 12 stay
+    focus-balanced and only the agent count changes along the
+    curve. Agents are built focus-major (4 per focus), so a plain
+    prefix would make small subsets single-focus."""
+    focuses = list(dict.fromkeys(agent_focus))
+    by_focus = {f: [i for i, x in enumerate(agent_focus) if x == f]
+                for f in focuses}
+    order = []
+    depth = 0
+    while len(order) < len(agent_focus):
+        for f in focuses:
+            if depth < len(by_focus[f]):
+                order.append(by_focus[f][depth])
+        depth += 1
+    return order
+
+
+def interpret_agent_curve(points: dict, prompt_only_valid: bool,
+                          sanity_pass: bool) -> dict:
+    """Agent-count curve verdict. ``points`` maps agent count (int)
+    to {"valid": bool, "total_latent_positions": int, ...}. The
+    headline is the largest count whose program the evaluator
+    accepts; whether validity tracks total latent positions, and
+    the remedy that implies, follow from the pattern plus the
+    12-agent prompt-only comparator."""
+    counts = sorted(points)
+    valid_counts = [n for n in counts if points[n].get("valid")]
+    last_valid = max(valid_counts) if valid_counts else None
+    first_invalid = next(
+        (n for n in counts if not points[n].get("valid")), None)
+    monotonic = all(
+        points[n].get("valid") for n in counts
+        if first_invalid is None or n < first_invalid)
+    if not sanity_pass:
+        verdict = ("summarizer_broken: no-cache sanity failed, "
+                   "curve proves nothing")
+        remedy = "fix the summarizer path before blaming agents"
+    elif last_valid is None:
+        verdict = ("no_valid_point: even one agent at cap "
+                   f"{CAP_STEPS} does not yield a valid program")
+        remedy = ("generation/format problem before accumulation; "
+                  "shorten generation or stop at the code fence")
+    elif first_invalid is None:
+        verdict = (f"all_valid: {counts[-1]} agents at cap "
+                   f"{CAP_STEPS} still write a valid program; v15 "
+                   "invalidity was not reproduced")
+        remedy = "scale agents or steps until validity breaks"
+    else:
+        verdict = (f"valid_up_to_{last_valid}_agents: program valid "
+                   f"at {last_valid} agents "
+                   f"({points[last_valid]['total_latent_positions']} "
+                   f"latent positions), invalid from "
+                   f"{first_invalid} agents "
+                   f"({points[first_invalid]['total_latent_positions']} "
+                   "latent positions)")
+        remedy = ("cap agents per summarizer at the last valid "
+                  "count, cut steps per agent as count grows so "
+                  "total latent positions stay in budget, or use "
+                  "hierarchical summarizers")
+    return {
+        "verdict": verdict,
+        "last_valid_agents": last_valid,
+        "first_invalid_agents": first_invalid,
+        "validity_monotonic": bool(monotonic),
+        "valid_by_count": {str(n): bool(points[n].get("valid"))
+                           for n in counts},
+        "total_latent_positions_by_count": {
+            str(n): points[n].get("total_latent_positions")
+            for n in counts},
+        "prompt_only_12_valid": bool(prompt_only_valid),
+        "latent_load_implicated": bool(
+            prompt_only_valid and first_invalid is not None),
+        "remedy": remedy,
+        "caveat": ("one run, one problem, greedy seed 0; the last "
+                   "valid count is measured, not universal"),
+    }
+
+
 def code_continuation_quality(text: str) -> dict:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     unique_ratio = len(set(lines)) / len(lines) if lines else 0.0
@@ -382,7 +477,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v15-production-cap20",
+    results: dict = {"version": "v16-agent-count-curve",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -445,102 +540,86 @@ def main() -> int:
         "output_head": sanity.text[:500],
     }
 
-    # Production concatenation at the measured safe cap: the same
-    # 12 focus agents rerun at CAP_STEPS latent steps, every cache
-    # concatenated into one summarizer writing solve. The packing
-    # evaluator scores the result as data, against the naive parent
-    # program evaluated the same way.
+    # Agent-count curve at the measured safe cap: the same 12
+    # focus agents rerun at CAP_STEPS latent steps, nested
+    # round-robin subsets 1/3/6/12 concatenated into one
+    # summarizer writing solve. Each point is judged by program
+    # validity under the packing evaluator, not continuation
+    # quality alone (v15 passed quality with an invalid program).
     cap_agents = [engine.run_agent(text, latent_steps=CAP_STEPS)
                   for text in agent_texts]
-    concat = engine.run_summarizer(
-        PROBLEM, cap_agents, sanity_tail, SwarmType.REFINEMENT,
-        max_new_tokens=512, seed=0, no_think=True,
-        assistant_prefill=CODE_PREFILL,
-    )
-    concat_quality = code_continuation_quality(concat.text)
-    program = extract_program(CODE_PREFILL, concat.text)
-    evaluator = evaluate_packing(program)
+    order = nested_subset_order(agent_focus)
+    counts = [n for n in AGENT_CURVE_COUNTS if n <= len(cap_agents)]
+
+    def run_point(label, subset):
+        out = engine.run_summarizer(
+            PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
+            max_new_tokens=512, seed=0, no_think=True,
+            assistant_prefill=CODE_PREFILL,
+        )
+        program = extract_program(CODE_PREFILL, out.text)
+        return {
+            "agents": len(subset),
+            "total_agent_cache_tokens": int(sum(
+                a.cache[0][0].shape[2] for a in subset)),
+            "total_latent_positions": int(sum(
+                a.cache[0][0].shape[2] - a.prompt_tokens
+                for a in subset)),
+            "summarizer_cache_tokens": out.cache_tokens,
+            "new_tokens": out.new_tokens,
+            "seconds": out.seconds,
+            "quality": code_continuation_quality(out.text),
+            "program_head": program[:2000],
+            "evaluator": evaluate_packing(program),
+        }
+
+    points = {}
+    for n in counts:
+        idx = order[:n]
+        point = run_point(f"agents_{n}", [cap_agents[i] for i in idx])
+        point["agent_indices"] = idx
+        point["focuses"] = [str(agent_focus[i]) for i in idx]
+        points[n] = point
+
+    # Comparator: all 12 agents prompt-only, caches cut back to
+    # the prompt segment, separating agent-count load from
+    # latent-position load.
+    prompt_only = run_point(
+        "agents_12_prompt_only",
+        [slice_agent_cache(a, a.prompt_tokens) for a in cap_agents])
+
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    results["gates"]["multi_agent_cap20"] = {
-        **concat_quality,
-        "agents": len(cap_agents),
-        "cap_steps": CAP_STEPS,
-        "total_agent_cache_tokens": int(sum(
-            a.cache[0][0].shape[2] for a in cap_agents)),
-        "summarizer_cache_tokens": concat.cache_tokens,
-        "new_tokens": concat.new_tokens,
-        "seconds": concat.seconds,
-        "program_head": program[:2000],
-        "evaluator": evaluator,
-        "baseline_naive_evaluator": evaluate_packing(naive_source),
+    curve_points = {
+        n: {"valid": bool(pt["evaluator"].get("valid")),
+            "total_latent_positions": pt["total_latent_positions"]}
+        for n, pt in points.items()
     }
-
-    # Break-point refinement: one fact agent runs the full latent
-    # trajectory; each condition slices its cache to prompt + N
-    # latent positions from that same trajectory (20/40 repeat the
-    # v14 anchors). prompt_only_after_latent cuts the full agent's
-    # cache back to the prompt segment.
-    full_agent = engine.run_agent(
-        secret_prompt(SECRET), latent_steps=args.latent_steps)
-    segment_norms = cache_segment_norms(full_agent)
-    variants = {}
-    for spec in probe_variants(args.latent_steps):
-        agent = None
-        agent_cache_tokens = 0
-        if spec["fact"] is not None:
-            keep = full_agent.prompt_tokens + spec["slice_steps"]
-            agent = slice_agent_cache(full_agent, keep)
-            agent_cache_tokens = int(agent.cache[0][0].shape[2])
-        tail = POSITIVE_TAIL if spec.get("fact_in_prompt") else PROBE_TAIL
-        probe = engine.run_summarizer(
-            PROBLEM,
-            [agent] if agent is not None else [],
-            tail,
-            SwarmType.REFINEMENT,
-            max_new_tokens=8,
-            seed=0,
-            temperature=0.0,
-            no_think=True,
-            assistant_prefill=ANSWER_PREFILL,
-            insertion=spec["insertion"],
-        )
-        variants[spec["name"]] = {
-            "fact": spec["fact"],
-            "fact_in_prompt": bool(spec.get("fact_in_prompt")),
-            "insertion": spec["insertion"],
-            "slice_steps": spec["slice_steps"],
-            "after_latent": bool(spec.get("after_latent")),
-            "agent_cache_tokens": agent_cache_tokens,
-            "summarizer_cache_tokens": probe.cache_tokens,
-            "secret_in_output": SECRET in probe.text,
-            "wrong_secret_in_output": WRONG_SECRET in probe.text,
-            "text": probe.text[:200],
-            "seconds": probe.seconds,
-        }
-    found = {name: v["secret_in_output"] for name, v in variants.items()}
-    controls_clean = not found["no_cache"]
-    interpretation = interpret_curve(found)
-    results["gates"]["kv_latent_curve"] = {
-        # The curve is diagnostic: the gate proves the probe itself
-        # is honest (controls clean, positive surfaces, prompt
-        # segment transfers as in v12/v14). Where the fact vanishes
-        # along 20-40 is the measurement, in interpretation.
+    interpretation = interpret_agent_curve(
+        curve_points,
+        prompt_only_valid=bool(prompt_only["evaluator"].get("valid")),
+        sanity_pass=bool(sanity_quality["pass"]),
+    )
+    results["gates"]["agent_count_curve"] = {
+        # The curve is a measurement: the gate proves it was taken
+        # honestly (sanity comparator sane, every point and the
+        # prompt-only comparator recorded with an evaluator
+        # verdict). Where validity breaks is the result, in
+        # interpretation.
         "pass": bool(
-            controls_clean
-            and found["positive_plain"]
-            and found["prompt_only_after_latent"]
+            sanity_quality["pass"]
+            and len(points) == len(counts)
+            and all("valid" in pt["evaluator"]
+                    for pt in points.values())
+            and "valid" in prompt_only["evaluator"]
         ),
-        "answer_prefill": ANSWER_PREFILL,
-        "variants": variants,
-        "controls_clean": controls_clean,
-        "cache_segment_norms": segment_norms,
+        "cap_steps": CAP_STEPS,
+        "subset_order": order,
+        "points": {f"agents_{n}": points[n] for n in counts},
+        "prompt_only_12": prompt_only,
+        "baseline_naive_evaluator": evaluate_packing(naive_source),
         "interpretation": interpretation,
     }
-
-    results["measurements"]["production_interpretation"] = (
-        interpret_production(concat_quality["pass"], evaluator,
-                             interpretation))
 
     # Measured budget.
     results["measurements"]["peak_vram_gb"] = torch.cuda.max_memory_allocated() / 1e9

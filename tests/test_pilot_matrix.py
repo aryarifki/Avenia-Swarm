@@ -195,3 +195,56 @@ class TestCodeQualityAndEvaluator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAgentCountCurve(unittest.TestCase):
+    def test_nested_round_robin_subsets(self):
+        focus = ["a"] * 4 + ["b"] * 4 + ["c"] * 4
+        order = pilot.nested_subset_order(focus)
+        self.assertEqual(order, [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11])
+        for n in pilot.AGENT_CURVE_COUNTS:
+            subset = order[:n]
+            self.assertEqual(len(set(subset)), n)
+        # Nested: each smaller subset is a prefix of the larger.
+        self.assertEqual(order[:1], order[:3][:1])
+        self.assertEqual(order[:3], order[:6][:3])
+        self.assertEqual(order[:6], order[:12][:6])
+        # Focus-balanced at 3 and 6.
+        self.assertEqual({focus[i] for i in order[:3]}, {"a", "b", "c"})
+        self.assertEqual(
+            [focus[i] for i in order[:6]].count("a"), 2)
+
+    def _points(self, valid):
+        return {n: {"valid": v, "total_latent_positions": 20 * n}
+                for n, v in valid.items()}
+
+    def test_valid_up_to_six_implicates_latent_load(self):
+        out = pilot.interpret_agent_curve(
+            self._points({1: True, 3: True, 6: True, 12: False}),
+            prompt_only_valid=True, sanity_pass=True)
+        self.assertEqual(out["last_valid_agents"], 6)
+        self.assertEqual(out["first_invalid_agents"], 12)
+        self.assertTrue(out["validity_monotonic"])
+        self.assertTrue(out["latent_load_implicated"])
+        self.assertIn("valid_up_to_6_agents", out["verdict"])
+        self.assertEqual(
+            out["total_latent_positions_by_count"]["12"], 240)
+
+    def test_all_valid_and_none_valid(self):
+        out = pilot.interpret_agent_curve(
+            self._points({1: True, 3: True, 6: True, 12: True}),
+            prompt_only_valid=True, sanity_pass=True)
+        self.assertEqual(out["last_valid_agents"], 12)
+        self.assertIsNone(out["first_invalid_agents"])
+        self.assertFalse(out["latent_load_implicated"])
+        out = pilot.interpret_agent_curve(
+            self._points({1: False, 3: False, 6: False, 12: False}),
+            prompt_only_valid=False, sanity_pass=True)
+        self.assertIsNone(out["last_valid_agents"])
+        self.assertIn("no_valid_point", out["verdict"])
+
+    def test_sanity_failure_voids_curve(self):
+        out = pilot.interpret_agent_curve(
+            self._points({1: True, 12: False}),
+            prompt_only_valid=True, sanity_pass=False)
+        self.assertIn("summarizer_broken", out["verdict"])
