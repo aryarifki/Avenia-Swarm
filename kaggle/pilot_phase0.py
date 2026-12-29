@@ -1,4 +1,4 @@
-"""Phase 0 pilot v23: easier evaluator task.
+"""Phase 0 pilot v24: cache-insertion dissection.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -155,6 +155,30 @@ sampled candidates temperature 0.8. Agent focuses are unchanged
 floor is valid and validity/score falls with agent count, that
 is the first lawful latent-accumulation verdict, stated with
 its numbers.
+
+v23 result: the floor was valid for the first time (2/8), but
+every cache point collapsed: 1/3/6/12 agents cap 20 all 0/8
+failing load, and the 12-agent prompt-only comparator with zero
+latent positions also 0/8 failing load. Cache insertion itself
+breaks long (256-token) generation, although the v12 short fact
+probe read the same kind of cache fine.
+
+v24 dissects that insertion on the v23 easy task, no-think
+sampling base, 8 candidates per point:
+
+- no-cache floor as the fixed comparator;
+- one prompt-only agent cache sliced to its first 16/32/64/128
+  tokens and full length, inserted mid (production path), to
+  find the cache length where generation breaks;
+- position/order variants at full length: mid (the full-length
+  point itself), prefix (cache first at original positions,
+  summarizer head prefilled on top), and mid_no_relocate
+  (same splice, keys not relocated);
+- per variant: cache length, insertion mode, valid of 8,
+  failing stages, best score;
+- interpretation: last cache length still valid, whether any
+  position variant rescues full length, and the mechanism the
+  pattern points to.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -1071,6 +1095,99 @@ def interpret_easy_task_curve(floor: dict, points: dict,
     return out
 
 
+CACHE_LENGTHS = (16, 32, 64, 128)
+INSERTION_VARIANTS = ("mid", "prefix", "mid_no_relocate")
+
+
+def interpret_insertion_dissection(floor: dict, lengths: dict,
+                                   variants: dict) -> dict:
+    """v24 verdict. ``lengths`` maps inserted cache length (int,
+    mid insertion, one prompt-only agent) to a candidate summary;
+    ``variants`` maps insertion mode at full length to the same.
+    Headline: last length still valid, whether a position variant
+    rescues full length, mechanism the pattern points to."""
+    floor_valid = floor.get("candidates_valid", 0) > 0
+    ordered = sorted(lengths)
+    valid_lengths = [n for n in ordered
+                     if lengths[n].get("candidates_valid", 0) > 0]
+    last_valid_length = max(valid_lengths) if valid_lengths else None
+    first_invalid_length = next(
+        (n for n in ordered
+         if lengths[n].get("candidates_valid", 0) == 0), None)
+    rescuers = [name for name, pt in variants.items()
+                if name != "mid"
+                and pt.get("candidates_valid", 0) > 0]
+    full_valid = variants.get("mid", {}).get(
+        "candidates_valid", 0) > 0
+    if not floor_valid:
+        verdict = ("floor_invalid_dissection_unreadable: no-cache "
+                   f"floor 0/{floor.get('candidates_total')} valid "
+                   "this run, insertion points prove nothing")
+        mechanism = "floor itself; rerun before dissecting"
+        remedy = "rerun; floor was 2/8 in v23"
+    elif full_valid:
+        verdict = ("full_length_mid_valid: one full prompt-only "
+                   "agent cache inserted mid wrote valid programs "
+                   "this run; v23 single-agent collapse not "
+                   "reproduced at prompt-only length")
+        mechanism = ("latent positions or multi-agent scale, "
+                     "not prompt-cache insertion alone")
+        remedy = ("add latent steps back in slices on the easy "
+                  "task to find where validity breaks")
+    elif rescuers:
+        verdict = ("position_variant_rescues: full-length mid "
+                   "invalid but " + ", ".join(rescuers)
+                   + " valid; insertion position/relocation is "
+                   "the mechanism")
+        mechanism = ("splice position or key relocation at "
+                     "full length, not cache content length")
+        remedy = ("adopt the rescuing insertion mode as the "
+                  "production path and rerun the agent curve")
+    elif last_valid_length is None:
+        verdict = ("breaks_at_shortest_cache: even "
+                   f"{ordered[0]} inserted cache tokens break "
+                   "generation and no position variant rescues; "
+                   "insertion mechanics, not length or content")
+        mechanism = ("position_ids/relocation/framing of the "
+                     "splice itself")
+        remedy = ("audit tail position_ids and relocated key "
+                  "angles against a natively prefilled cache of "
+                  "the same tokens")
+    else:
+        verdict = (f"valid_up_to_{last_valid_length}_cache_tokens: "
+                   "generation survives inserted cache up to "
+                   f"{last_valid_length} tokens, breaks at "
+                   f"{first_invalid_length}, no position variant "
+                   "rescues full length")
+        mechanism = ("inserted-cache length / attention load, "
+                     "not splice position")
+        remedy = ("cap inserted cache per summarizer near the "
+                  "last valid length, compress agent caches, or "
+                  "hierarchical summarizers")
+    return {
+        "verdict": verdict,
+        "floor_valid": bool(floor_valid),
+        "floor_valid_count": floor.get("candidates_valid"),
+        "floor_candidates_total": floor.get("candidates_total"),
+        "valid_by_cache_length": {
+            str(n): lengths[n].get("candidates_valid")
+            for n in ordered},
+        "last_valid_cache_length": last_valid_length,
+        "first_invalid_cache_length": first_invalid_length,
+        "valid_by_insertion_variant": {
+            name: pt.get("candidates_valid")
+            for name, pt in variants.items()},
+        "rescuing_variants": rescuers,
+        "mechanism": mechanism,
+        "remedy": remedy,
+        "task_contract": TASK_CONTRACT,
+        "caveat": ("8 candidates/point, temperature 0.8, one "
+                   "prompt-only agent sliced from its first "
+                   "token, easy grid-points task; lengths "
+                   "measured, not universal"),
+    }
+
+
 def novelty_metrics(agents, agent_focus, focuses) -> dict:
     """Recorded as data only in v10; novelty is not a gate."""
     out = {}
@@ -1104,7 +1221,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v23-easier-evaluator-task",
+    results: dict = {"version": "v24-cache-insertion-dissection",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -1158,10 +1275,11 @@ def main() -> int:
         "immediately after the function."
     )
 
-    def run_sampled_point(subset):
+    def run_sampled_point(subset, insertion="mid"):
         """8 sampled candidates, v19 no-think base: empty-think
         prefill, indented code prefill, 256-token budget,
-        first-block extraction. Evaluator picks the best."""
+        first-block extraction. Evaluator picks the best.
+        ``insertion`` is the engine splice mode (v24 dissection)."""
         candidates = []
         cache_tokens = None
         total_seconds = 0.0
@@ -1172,6 +1290,7 @@ def main() -> int:
                 temperature=SAMPLE_TEMPERATURE,
                 no_think=True,
                 assistant_prefill=CODE_PREFILL,
+                insertion=insertion,
             )
             block = extract_code_block(CODE_PREFILL, out.text,
                                        out.new_tokens)
@@ -1205,6 +1324,10 @@ def main() -> int:
                          "temperature": SAMPLE_TEMPERATURE,
                          "seeds": list(SAMPLE_SEEDS)},
             "generation": "no_think_v19_base",
+            "insertion": insertion,
+            "failing_stages": [
+                c["evaluator"].get("stage") for c in candidates
+                if not c["evaluator"].get("valid")],
         })
         return summary
 
@@ -1217,39 +1340,48 @@ def main() -> int:
         **floor,
     }
 
-    # Agent-count curve at cap 20, nested subsets as v16-v18,
-    # each point sampled; evaluator picks the best candidate.
-    cap_agents = [engine.run_agent(text, latent_steps=CAP_STEPS)
-                  for text in agent_texts]
-    order = nested_subset_order(agent_focus)
-    counts = [n for n in AGENT_CURVE_COUNTS if n <= len(cap_agents)]
-    points = {}
-    for n in counts:
-        idx = order[:n]
-        point = run_sampled_point([cap_agents[i] for i in idx])
-        point["agent_indices"] = idx
-        point["focuses"] = [str(agent_focus[i]) for i in idx]
-        points[n] = point
-
-    prompt_only = run_sampled_point(
-        [slice_agent_cache(a, a.prompt_tokens) for a in cap_agents])
+    # v24 insertion dissection: one prompt-only agent cache,
+    # sliced to graded lengths (mid insertion), plus position
+    # variants at full length. The agent is agents[0] with its
+    # latent segment cut away, so no latent positions are present
+    # in any dissection point.
+    dissection_agent = slice_agent_cache(agents[0], agents[0].prompt_tokens)
+    full_length = int(agents[0].prompt_tokens)
+    length_points = {}
+    for keep in CACHE_LENGTHS:
+        if keep < full_length:
+            point = run_sampled_point(
+                [slice_agent_cache(dissection_agent, keep)])
+            point["cache_length"] = keep
+            length_points[keep] = point
+    full_mid = run_sampled_point([dissection_agent])
+    full_mid["cache_length"] = full_length
+    length_points[full_length] = full_mid
+    variants = {"mid": full_mid}
+    for mode in ("prefix", "mid_no_relocate"):
+        point = run_sampled_point([dissection_agent], insertion=mode)
+        point["cache_length"] = full_length
+        variants[mode] = point
 
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    interpretation = interpret_easy_task_curve(floor, points, prompt_only)
-    results["gates"]["agent_count_curve"] = {
+    interpretation = interpret_insertion_dissection(
+        floor, length_points, variants)
+    all_points = list(length_points.values()) + [
+        variants[m] for m in ("prefix", "mid_no_relocate")]
+    results["gates"]["insertion_dissection"] = {
         "pass": bool(
-            len(points) == len(counts)
+            floor["candidates_total"] == SAMPLE_CANDIDATES
             and all(pt["candidates_total"] == SAMPLE_CANDIDATES
-                    for pt in points.values())
-            and floor["candidates_total"] == SAMPLE_CANDIDATES
-            and prompt_only["candidates_total"] == SAMPLE_CANDIDATES
+                    for pt in all_points)
         ),
-        "cap_steps": CAP_STEPS,
-        "subset_order": order,
+        "agent_focus": str(agent_focus[0]),
+        "full_cache_length": full_length,
+        "slice": "first N tokens of one prompt-only agent cache",
         "floor_no_cache": floor,
-        "points": {f"agents_{n}": points[n] for n in counts},
-        "prompt_only_12": prompt_only,
+        "length_points": {f"cache_{n}": length_points[n]
+                          for n in sorted(length_points)},
+        "insertion_variants": variants,
         "baseline_naive_evaluator": evaluate_points(naive_source),
         "task_contract": TASK_CONTRACT,
         "interpretation": interpretation,

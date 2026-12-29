@@ -628,3 +628,79 @@ class TestEasyTaskV23(unittest.TestCase):
         self.assertFalse(
             out["curve_readable_as_latent_accumulation"])
         self.assertFalse(out["latent_load_implicated"])
+
+
+class TestInsertionDissectionV24(unittest.TestCase):
+    def _pt(self, valid):
+        return {"candidates_valid": valid, "candidates_total": 8}
+
+    def _lengths(self, valids):
+        return {n: self._pt(v) for n, v in valids.items()}
+
+    def test_slice_agent_cache_keeps_first_tokens(self):
+        import dataclasses
+
+        @dataclasses.dataclass
+        class FakeAgent:
+            cache: list
+            prompt_tokens: int = 10
+
+        class FakeTensor:
+            def __init__(self, seq):
+                self.shape = (1, 2, seq, 4)
+
+            def __getitem__(self, key):
+                return FakeTensor(key[2].stop)
+
+        agent = FakeAgent(cache=[(FakeTensor(10), FakeTensor(10))])
+        sliced = pilot.slice_agent_cache(agent, 4)
+        self.assertEqual(sliced.cache[0][0].shape[2], 4)
+        self.assertEqual(agent.cache[0][0].shape[2], 10)
+
+    def test_valid_up_to_length_no_rescue(self):
+        out = pilot.interpret_insertion_dissection(
+            self._pt(2),
+            self._lengths({16: 3, 32: 2, 64: 0, 128: 0, 184: 0}),
+            {"mid": self._pt(0), "prefix": self._pt(0),
+             "mid_no_relocate": self._pt(0)})
+        self.assertIn("valid_up_to_32_cache_tokens", out["verdict"])
+        self.assertEqual(out["last_valid_cache_length"], 32)
+        self.assertEqual(out["first_invalid_cache_length"], 64)
+        self.assertEqual(out["rescuing_variants"], [])
+
+    def test_breaks_at_shortest_cache(self):
+        out = pilot.interpret_insertion_dissection(
+            self._pt(2),
+            self._lengths({16: 0, 32: 0, 184: 0}),
+            {"mid": self._pt(0), "prefix": self._pt(0),
+             "mid_no_relocate": self._pt(0)})
+        self.assertIn("breaks_at_shortest_cache", out["verdict"])
+        self.assertIsNone(out["last_valid_cache_length"])
+
+    def test_position_variant_rescues(self):
+        out = pilot.interpret_insertion_dissection(
+            self._pt(2),
+            self._lengths({16: 0, 184: 0}),
+            {"mid": self._pt(0), "prefix": self._pt(4),
+             "mid_no_relocate": self._pt(0)})
+        self.assertIn("position_variant_rescues", out["verdict"])
+        self.assertEqual(out["rescuing_variants"], ["prefix"])
+
+    def test_floor_invalid_unreadable(self):
+        out = pilot.interpret_insertion_dissection(
+            self._pt(0),
+            self._lengths({16: 0, 184: 0}),
+            {"mid": self._pt(0), "prefix": self._pt(0),
+             "mid_no_relocate": self._pt(0)})
+        self.assertIn("floor_invalid_dissection_unreadable",
+                      out["verdict"])
+        self.assertFalse(out["floor_valid"])
+
+    def test_full_length_mid_valid(self):
+        out = pilot.interpret_insertion_dissection(
+            self._pt(2),
+            self._lengths({16: 3, 184: 2}),
+            {"mid": self._pt(2), "prefix": self._pt(0),
+             "mid_no_relocate": self._pt(0)})
+        self.assertIn("full_length_mid_valid", out["verdict"])
+        self.assertEqual(out["last_valid_cache_length"], 184)
