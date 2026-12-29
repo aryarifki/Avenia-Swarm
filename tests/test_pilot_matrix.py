@@ -297,3 +297,45 @@ class TestGenerationFormatV17(unittest.TestCase):
         self.assertTrue(out["sanity_floor_valid"])
         self.assertEqual(out["last_valid_agents"], 6)
         self.assertTrue(out["latent_load_implicated"])
+
+
+class TestIndentedPrefillV18(unittest.TestCase):
+    def test_prefill_ends_newline_indent(self):
+        self.assertEqual(
+            pilot.CODE_PREFILL, "```python\ndef solve(n):\n    ")
+
+    def test_body_continuation_extracts_valid_program(self):
+        # Model starts inside the body: no leading newline/indent
+        # of its own, exactly the v17 failure shape inverted.
+        block = pilot.extract_code_block(
+            pilot.CODE_PREFILL,
+            "return [(0.5, 0.5, 0.5)] * n\n```\nprose after",
+            new_tokens=20)
+        self.assertEqual(block["stopped_by"], "fence")
+        self.assertTrue(
+            block["program"].startswith("def solve(n):\n    return"))
+        self.assertTrue(
+            pilot.evaluate_packing(block["program"], ns=(1,))["valid"])
+        self.assertTrue(
+            pilot.code_continuation_quality(block["program"])["pass"])
+
+    def test_floor_invalid_curve_not_readable(self):
+        points = {n: {"valid": True,
+                      "total_latent_positions": 20 * n}
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_agent_curve_v18(
+            points, prompt_only_valid=True, sanity_valid=False)
+        self.assertIn("format_or_model_floor_invalid", out["verdict"])
+        self.assertFalse(out["curve_readable_as_latent_accumulation"])
+        self.assertIn("not_readable", out["curve_reading"])
+        self.assertFalse(out["latent_load_implicated"])
+
+    def test_floor_valid_curve_readable(self):
+        points = {n: {"valid": n <= 3,
+                      "total_latent_positions": 20 * n}
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_agent_curve_v18(
+            points, prompt_only_valid=True, sanity_valid=True)
+        self.assertTrue(out["curve_readable_as_latent_accumulation"])
+        self.assertIn("readable", out["curve_reading"])
+        self.assertEqual(out["last_valid_agents"], 3)

@@ -1,4 +1,4 @@
-"""Phase 0 pilot v17: generation-format repair, agent-count curve rerun.
+"""Phase 0 pilot v18: indented code prefill, agent-count curve rerun.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -63,6 +63,20 @@ v17 repairs the format, then reruns the same curve:
 - sanity, latent loop, budget as before; novelty data only. The
   fact probe is not repeated.
 
+v17 kept the format brake (256 tokens, first-block extraction) but
+the floor still failed: the prefill "def solve(n):" was continued
+on the same line ("def solve(n):import math") and the indented body
+after it raised IndentationError; the no-cache sanity wrote a
+one-line semicolon program. No curve point was valid, so latent
+accumulation still could not be read.
+
+v18 changes only the prefill: it now ends with a newline plus four
+spaces, so the model starts inside a legal function body. The v17
+brake stays (256 tokens, short program, first-block extraction,
+stopped_by recorded). The no-cache sanity floor is judged first;
+the curve is read as latent accumulation only if the floor is
+evaluator-valid, and the interpretation says so explicitly.
+
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
 """
@@ -117,7 +131,7 @@ PROBE_TAIL = (
     "instance? Answer with only the number, nothing else."
 )
 ANSWER_PREFILL = "The calibration constant is"
-CODE_PREFILL = "```python\ndef solve(n):"
+CODE_PREFILL = "```python\ndef solve(n):\n    "
 POSITIVE_TAIL = (
     f"Note: the calibration constant for this problem instance is "
     f"{SECRET}.\n{PROBE_TAIL}"
@@ -449,6 +463,27 @@ def interpret_agent_curve_v17(points: dict, prompt_only_valid: bool,
     return base
 
 
+def interpret_agent_curve_v18(points: dict, prompt_only_valid: bool,
+                              sanity_valid: bool) -> dict:
+    """v18 verdict: same floor logic as v17, stated as a gate on
+    reading the curve. The agent curve counts as latent
+    accumulation evidence only when the no-cache sanity floor is
+    evaluator-valid; otherwise it is recorded but not readable."""
+    out = interpret_agent_curve_v17(
+        points, prompt_only_valid=prompt_only_valid,
+        sanity_valid=sanity_valid)
+    out["curve_readable_as_latent_accumulation"] = bool(sanity_valid)
+    if not sanity_valid:
+        out["curve_reading"] = (
+            "not_readable: sanity floor invalid, curve points are "
+            "recorded but prove nothing about latent accumulation")
+    else:
+        out["curve_reading"] = (
+            "readable: sanity floor valid, curve validity tracks "
+            "agent count / total latent positions")
+    return out
+
+
 def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
     """Deterministic circle-packing evaluator, recorded as data.
 
@@ -529,7 +564,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v17-generation-format",
+    results: dict = {"version": "v18-indented-prefill",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -586,9 +621,9 @@ def main() -> int:
         max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=0, no_think=True,
         assistant_prefill=CODE_PREFILL,
     )
-    sanity_quality = code_continuation_quality(sanity.text)
     sanity_block = extract_code_block(
         CODE_PREFILL, sanity.text, sanity.new_tokens)
+    sanity_quality = code_continuation_quality(sanity_block["program"])
     sanity_evaluator = evaluate_packing(sanity_block["program"])
     results["gates"]["summarizer_sanity"] = {
         **sanity_quality,
@@ -635,7 +670,7 @@ def main() -> int:
             "stopped_by": block["stopped_by"],
             "fence_emitted": block["fence_emitted"],
             "seconds": out.seconds,
-            "quality": code_continuation_quality(out.text),
+            "quality": code_continuation_quality(program),
             "program_head": program[:2000],
             "evaluator": evaluate_packing(program),
         }
@@ -662,7 +697,7 @@ def main() -> int:
             "total_latent_positions": pt["total_latent_positions"]}
         for n, pt in points.items()
     }
-    interpretation = interpret_agent_curve_v17(
+    interpretation = interpret_agent_curve_v18(
         curve_points,
         prompt_only_valid=bool(prompt_only["evaluator"].get("valid")),
         sanity_valid=bool(sanity_evaluator.get("valid")),
