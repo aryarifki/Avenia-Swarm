@@ -1,4 +1,4 @@
-"""Phase 0 pilot v20: thinking allowed, sampling, evaluator picks.
+"""Phase 0 pilot v21: evaluator repair loop on the v19 base.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -106,6 +106,22 @@ extracted for the evaluator, think/total tokens and stopped_by
 recorded. Sampling 8 candidates temperature 0.8 seeds 0-7 as
 v19; points floor, curve 1/3/6/12 cap 20, 12 prompt-only.
 Verdict states plainly if the floor stays 0/8 even with think.
+
+v20 result: floor 0/8 again; every floor candidate spent all 1024
+tokens inside an unclosed think block and never reached code.
+
+v21 returns to the v19 no-think base (empty-think prefill, indented
+code prefill, 256-token budget, first-block extraction, 8 sampled
+candidates temperature 0.8) -- the floor state closest to valid --
+and adds the evaluator repair loop SwarmEvolve itself uses: the
+best candidate per point gets the evaluator's exact feedback
+(failing stage, error, partial scores) as a plain-text turn after
+the same agent cache, so latent load stays present every round,
+and rewrites the program, up to 4 repair rounds or valid. Each
+round records the incoming error, outgoing validity and scores;
+repair always restarts from the best-so-far program. Only the best
+initial candidate is repaired (GPU time), stated in the JSON.
+Verdict states plainly if the floor stays invalid after repair.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -700,6 +716,112 @@ def interpret_thinking_curve(floor: dict, points: dict,
     return out
 
 
+REPAIR_ROUNDS = 4
+REPAIR_SEED_BASE = 100
+
+
+def repair_feedback(program: str, evaluator: dict) -> str:
+    """Exact evaluator feedback as a plain-text tail turn: the
+    failing stage, the error verbatim, partial scores, then the
+    rewrite instruction. The evaluator's requirements are restated
+    because they are the contract the error refers to."""
+    scores = evaluator.get("scores") or {}
+    score_text = (", ".join(f"n={n}: {v:.4f}"
+                            for n, v in sorted(scores.items(),
+                                               key=lambda kv: int(kv[0])))
+                  if scores else "none")
+    return (
+        "Your previous program:\n```python\n"
+        f"{program}```\n"
+        "Evaluator feedback: INVALID. "
+        f"Failing stage: {evaluator.get('stage', 'unknown')}. "
+        f"Error: {evaluator.get('error', 'unknown')}. "
+        f"Partial scores before failure: {score_text}.\n"
+        "The evaluator requires: solve(n) returns exactly n "
+        "circles (x, y, r), all radii equal, every circle fully "
+        "inside the unit square (r <= x <= 1-r, r <= y <= 1-r), "
+        "and no two circles overlapping (center distance >= 2r). "
+        "It tests n=1, 5, 10, 20 and scores the sum of radii.\n"
+        "Rewrite the complete program fixing this exact failure. "
+        "Keep it short: at most 30 lines, no docstring, no "
+        "comments, and close the fence immediately after the "
+        "function."
+    )
+
+
+def interpret_repair_curve(floor: dict, points: dict,
+                           prompt_only: dict) -> dict:
+    """v21 verdict. Each point carries repair_valid (valid after
+    the repair loop), repair_rounds_used (0 if the initial best
+    was already valid, None if never valid), initial
+    candidates_valid, total_latent_positions."""
+    floor_valid = bool(floor.get("repair_valid"))
+    counts = sorted(points)
+    with_valid = [n for n in counts if points[n].get("repair_valid")]
+    last_valid = max(with_valid) if with_valid else None
+    rounds = {str(n): points[n].get("repair_rounds_used")
+              for n in counts}
+    if not floor_valid:
+        verdict = ("floor_invalid_even_repaired: no-cache floor "
+                   "stayed invalid after "
+                   f"{REPAIR_ROUNDS} evaluator repair rounds; "
+                   "model path still broken, curve not readable "
+                   "as latent accumulation")
+        remedy = ("stronger model or bounded-think decoding "
+                  "until the repaired floor is valid, then rerun")
+    elif last_valid is None:
+        verdict = ("floor_valid_curve_invalid_repaired: repaired "
+                   "floor valid but no agent count reached valid "
+                   "even after repair; agent cache load breaks "
+                   "generation and repair alike")
+        remedy = ("reduce latent steps per agent below cap 20 "
+                  "or hierarchical summarizers")
+    elif last_valid == counts[-1]:
+        verdict = (f"all_counts_valid_after_repair: every count "
+                   f"up to {last_valid} agents reached a valid "
+                   "program through evaluator repair")
+        remedy = "scale agents/steps, then iterate evolution rounds"
+    else:
+        verdict = (f"valid_up_to_{last_valid}_agents_repaired: "
+                   f"repair reached valid up to {last_valid} "
+                   "agents, not beyond; latent load implicated "
+                   "under repair")
+        remedy = ("cap agents per summarizer at last valid "
+                  "count, cut steps as count grows, or "
+                  "hierarchical summarizers")
+    return {
+        "verdict": verdict,
+        "floor_valid_after_repair": floor_valid,
+        "floor_initial_valid_count": floor.get("candidates_valid"),
+        "floor_repair_rounds_used": floor.get("repair_rounds_used"),
+        "last_count_valid_after_repair": last_valid,
+        "valid_after_repair_by_count": {
+            str(n): bool(points[n].get("repair_valid"))
+            for n in counts},
+        "repair_rounds_by_count": rounds,
+        "initial_valid_count_by_count": {
+            str(n): points[n].get("candidates_valid")
+            for n in counts},
+        "total_latent_positions_by_count": {
+            str(n): points[n].get("total_latent_positions")
+            for n in counts},
+        "prompt_only_12_valid_after_repair": bool(
+            prompt_only.get("repair_valid")),
+        "prompt_only_12_repair_rounds_used": prompt_only.get(
+            "repair_rounds_used"),
+        "curve_readable_as_latent_accumulation": bool(floor_valid),
+        "latent_load_implicated": bool(
+            floor_valid and last_valid is not None
+            and last_valid < counts[-1]
+            and prompt_only.get("repair_valid")),
+        "remedy": remedy,
+        "caveat": ("repair chain starts from the single best of "
+                   "8 sampled candidates per point, temperature "
+                   "0.8, one problem; rounds measured, not "
+                   "universal"),
+    }
+
+
 def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
     """Deterministic circle-packing evaluator, recorded as data.
 
@@ -780,7 +902,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v20-thinking-allowed",
+    results: dict = {"version": "v21-repair-loop",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -828,30 +950,29 @@ def main() -> int:
     # signature.
     sanity_tail = (
         f"{PARENT}\nWrite an improved complete program. "
-        "Think first about a correct packing construction, then "
-        "reply with the code in one python block. Keep the "
-        "program short: at most 30 lines, no docstring, no "
-        "comments, and close the fence immediately after the "
-        "function."
+        "Keep the program short: at most 30 lines, no "
+        "docstring, no comments, and close the fence "
+        "immediately after the function."
     )
 
     def run_sampled_point(subset):
-        """8 sampled candidates (temperature 0.8, seeds 0-7) for
-        one summarizer point; evaluator judges each, best picked."""
+        """8 sampled candidates (temperature 0.8, seeds 0-7) on
+        the v19 no-think base, evaluator picks the best, then up
+        to REPAIR_ROUNDS repair rounds from that best candidate
+        with exact evaluator feedback after the same agent
+        cache. Only the best initial candidate is repaired."""
         candidates = []
         cache_tokens = None
         total_seconds = 0.0
         for seed in SAMPLE_SEEDS:
             out = engine.run_summarizer(
                 PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-                max_new_tokens=THINK_MAX_NEW_TOKENS, seed=seed,
+                max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=seed,
                 temperature=SAMPLE_TEMPERATURE,
-                no_think=False, assistant_prefill="",
+                no_think=True, assistant_prefill=CODE_PREFILL,
             )
-            block = extract_think_code(out.text, out.new_tokens)
-            think_tokens = len(engine.tokenizer(
-                out.text.split("</think>", 1)[0]).input_ids) \
-                if block["think_present"] else 0
+            block = extract_code_block(CODE_PREFILL, out.text,
+                                       out.new_tokens)
             program = block["program"]
             cache_tokens = out.cache_tokens
             total_seconds += out.seconds
@@ -859,20 +980,61 @@ def main() -> int:
                 "seed": seed,
                 "temperature": SAMPLE_TEMPERATURE,
                 "new_tokens": out.new_tokens,
-                "token_budget": THINK_MAX_NEW_TOKENS,
-                "think_tokens": think_tokens,
-                "think_present": block["think_present"],
-                "think_closed": block["think_closed"],
-                "think_chars": block["think_chars"],
-                "think_head": block["think_head"],
+                "token_budget": SOLVE_MAX_NEW_TOKENS,
                 "stopped_by": block["stopped_by"],
                 "fence_emitted": block["fence_emitted"],
                 "seconds": out.seconds,
                 "quality": code_continuation_quality(program),
+                "program": program,
                 "program_head": program[:2000],
                 "evaluator": evaluate_packing(program),
             })
         summary = summarize_candidates(candidates)
+        best = select_best_candidate(candidates)
+        repair_rounds = []
+        current_program = best["program"]
+        current_evaluator = best["evaluator"]
+        rounds_used = 0 if current_evaluator.get("valid") else None
+        for round_no in range(1, REPAIR_ROUNDS + 1):
+            if current_evaluator.get("valid"):
+                break
+            feedback = repair_feedback(current_program,
+                                       current_evaluator)
+            out = engine.run_summarizer(
+                PROBLEM, subset, feedback, SwarmType.REFINEMENT,
+                max_new_tokens=SOLVE_MAX_NEW_TOKENS,
+                seed=REPAIR_SEED_BASE + round_no,
+                temperature=SAMPLE_TEMPERATURE,
+                no_think=True, assistant_prefill=CODE_PREFILL,
+            )
+            block = extract_code_block(CODE_PREFILL, out.text,
+                                       out.new_tokens)
+            program = block["program"]
+            evaluator = evaluate_packing(program)
+            total_seconds += out.seconds
+            improved = _candidate_rank(
+                {"evaluator": evaluator}) > _candidate_rank(
+                {"evaluator": current_evaluator})
+            repair_rounds.append({
+                "round": round_no,
+                "seed": REPAIR_SEED_BASE + round_no,
+                "feedback_stage_in": current_evaluator.get("stage"),
+                "feedback_error_in": current_evaluator.get("error"),
+                "feedback_scores_in": current_evaluator.get("scores"),
+                "new_tokens": out.new_tokens,
+                "stopped_by": block["stopped_by"],
+                "seconds": out.seconds,
+                "improved_over_best_so_far": bool(improved),
+                "program": program,
+                "program_head": program[:2000],
+                "evaluator": evaluator,
+            })
+            if improved or evaluator.get("valid"):
+                current_program = program
+                current_evaluator = evaluator
+            if current_evaluator.get("valid"):
+                rounds_used = round_no
+                break
         summary.update({
             "agents": len(subset),
             "total_agent_cache_tokens": int(sum(
@@ -885,15 +1047,26 @@ def main() -> int:
             "sampling": {"candidates": SAMPLE_CANDIDATES,
                          "temperature": SAMPLE_TEMPERATURE,
                          "seeds": list(SAMPLE_SEEDS)},
+            "repair": {
+                "repaired_candidates": 1,
+                "max_rounds": REPAIR_ROUNDS,
+                "choice": ("only the best initial candidate is "
+                           "repaired (GPU time)"),
+                "rounds": repair_rounds,
+            },
+            "repair_valid": bool(current_evaluator.get("valid")),
+            "repair_rounds_used": rounds_used,
+            "final_evaluator": current_evaluator,
+            "final_program_head": current_program[:2000],
         })
         return summary
 
     # Floor: no agent cache, sampled the same way as every point.
     floor = run_sampled_point([])
     results["gates"]["summarizer_sanity"] = {
-        "pass": bool(floor["candidates_valid"] > 0),
-        "prefill": "",
-        "thinking_allowed": True,
+        "pass": bool(floor["repair_valid"]),
+        "prefill": CODE_PREFILL,
+        "thinking_allowed": False,
         **floor,
     }
 
@@ -916,7 +1089,7 @@ def main() -> int:
 
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    interpretation = interpret_thinking_curve(floor, points, prompt_only)
+    interpretation = interpret_repair_curve(floor, points, prompt_only)
     results["gates"]["agent_count_curve"] = {
         "pass": bool(
             len(points) == len(counts)

@@ -452,3 +452,56 @@ class TestThinkingV20(unittest.TestCase):
         self.assertTrue(out["floor_valid_with_think"])
         self.assertEqual(out["last_count_with_valid_candidate"], 3)
         self.assertTrue(out["latent_load_implicated"])
+
+
+class TestRepairV21(unittest.TestCase):
+    def test_feedback_carries_exact_error(self):
+        program = "def solve(n):\n    return [(0.5, 0.5, 0.5)] * n\n"
+        evaluator = {"valid": False, "stage": "solve(5)",
+                     "error": "circles overlap",
+                     "scores": {"1": 0.5}}
+        text = pilot.repair_feedback(program, evaluator)
+        self.assertIn("solve(5)", text)
+        self.assertIn("circles overlap", text)
+        self.assertIn("n=1: 0.5000", text)
+        self.assertIn("return [(0.5, 0.5, 0.5)] * n", text)
+        self.assertIn("exactly n", text)
+
+    def test_feedback_no_partial_scores(self):
+        text = pilot.repair_feedback(
+            "def solve(n):\n    return []\n",
+            {"valid": False, "stage": "load",
+             "error": "SyntaxError: bad"})
+        self.assertIn("Partial scores before failure: none", text)
+        self.assertIn("SyntaxError: bad", text)
+
+    def _point(self, n, valid, rounds):
+        return {"candidates_valid": 0, "candidates_total": 8,
+                "repair_valid": valid,
+                "repair_rounds_used": rounds,
+                "total_latent_positions": 20 * n}
+
+    def test_floor_invalid_even_repaired(self):
+        floor = self._point(0, False, None)
+        points = {n: self._point(n, False, None)
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_repair_curve(
+            floor, points, self._point(12, False, None))
+        self.assertIn("floor_invalid_even_repaired", out["verdict"])
+        self.assertFalse(out["floor_valid_after_repair"])
+        self.assertFalse(out["curve_readable_as_latent_accumulation"])
+        self.assertFalse(out["latent_load_implicated"])
+
+    def test_valid_up_to_count_repaired(self):
+        floor = self._point(0, True, 2)
+        points = {1: self._point(1, True, 1),
+                  3: self._point(3, True, 3),
+                  6: self._point(6, False, None),
+                  12: self._point(12, False, None)}
+        out = pilot.interpret_repair_curve(
+            floor, points, self._point(12, True, 4))
+        self.assertEqual(out["last_count_valid_after_repair"], 3)
+        self.assertEqual(out["floor_repair_rounds_used"], 2)
+        self.assertEqual(out["repair_rounds_by_count"]["3"], 3)
+        self.assertTrue(out["latent_load_implicated"])
+        self.assertTrue(out["curve_readable_as_latent_accumulation"])
