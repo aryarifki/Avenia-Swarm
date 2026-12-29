@@ -562,3 +562,69 @@ class TestBoundedThinkV22(unittest.TestCase):
         self.assertEqual(out["last_count_with_valid_candidate"], 3)
         self.assertTrue(out["latent_load_implicated"])
         self.assertTrue(out["valid_rate_falls_with_latent_load"])
+
+
+class TestEasyTaskV23(unittest.TestCase):
+    REFERENCE = (
+        "import math\n"
+        "def solve(n):\n"
+        "    k = math.ceil(math.sqrt(n))\n"
+        "    return [(((i % k) + 0.5) / k, ((i // k) + 0.5) / k)"
+        " for i in range(n)]\n")
+
+    def test_reference_grid_valid(self):
+        ev = pilot.evaluate_points(self.REFERENCE)
+        self.assertTrue(ev["valid"], ev)
+        self.assertEqual(ev["scores"]["1"], 1.0)
+        self.assertAlmostEqual(ev["scores"]["5"], 1 / 3)
+        self.assertAlmostEqual(ev["scores"]["10"], 0.25)
+        self.assertAlmostEqual(ev["scores"]["20"], 0.2)
+
+    def test_coinciding_points_invalid(self):
+        ev = pilot.evaluate_points(
+            "def solve(n):\n    return [(0.5, 0.5)] * n\n")
+        self.assertFalse(ev["valid"])
+        self.assertEqual(ev["stage"], "solve(5)")
+        self.assertIn("coincide", ev["error"])
+
+    def test_wrong_count_and_outside_invalid(self):
+        ev = pilot.evaluate_points(
+            "def solve(n):\n    return [(0.5, 0.5)]\n")
+        self.assertFalse(ev["valid"])
+        ev = pilot.evaluate_points(
+            "def solve(n):\n"
+            "    return [(i / max(n - 1, 1) * 2, 0.5)"
+            " for i in range(n)]\n")
+        self.assertFalse(ev["valid"])
+        self.assertIn("outside", ev["error"])
+
+    def _points(self, valids):
+        return {n: {"candidates_valid": v, "candidates_total": 8,
+                    "valid_rate": v / 8,
+                    "total_latent_positions": 20 * n,
+                    "best_evaluator": {"valid": v > 0,
+                                       "scores": {"10": 0.25}}}
+                for n, v in valids.items()}
+
+    def test_floor_valid_curve_declines_is_lawful_verdict(self):
+        floor = {"candidates_valid": 8, "candidates_total": 8}
+        out = pilot.interpret_easy_task_curve(
+            floor, self._points({1: 8, 3: 6, 6: 2, 12: 0}),
+            {"candidates_valid": 7, "candidates_total": 8})
+        self.assertIn("floor_valid_curve_declines", out["verdict"])
+        self.assertTrue(out["floor_valid_easy_task"])
+        self.assertTrue(
+            out["curve_readable_as_latent_accumulation"])
+        self.assertTrue(out["latent_load_implicated"])
+        self.assertEqual(out["last_count_with_valid_candidate"], 6)
+        self.assertIn("task_contract", out)
+
+    def test_floor_invalid_even_easy_task(self):
+        floor = {"candidates_valid": 0, "candidates_total": 8}
+        out = pilot.interpret_easy_task_curve(
+            floor, self._points({1: 0, 3: 0, 6: 0, 12: 0}),
+            {"candidates_valid": 0, "candidates_total": 8})
+        self.assertIn("floor_invalid_even_easy_task", out["verdict"])
+        self.assertFalse(
+            out["curve_readable_as_latent_accumulation"])
+        self.assertFalse(out["latent_load_implicated"])

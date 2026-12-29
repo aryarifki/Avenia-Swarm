@@ -1,4 +1,4 @@
-"""Phase 0 pilot v22: bounded think, then forced code.
+"""Phase 0 pilot v23: easier evaluator task.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -137,6 +137,25 @@ temperature 0.8 seeds 0-7, floor / curve 1/3/6/12 cap 20 /
 prompt-only 12 as before. Verdict states plainly if the floor
 stays 0/8 even with bounded think.
 
+v22 result: floor 0/8 even with bounded think; 48/48 candidates
+hit the 256-token think cap without closing naturally. Four
+floor remedies measured failed: sampling, free think, repair
+loop, bounded think. The 3B model cannot write a correct
+general circle packing in this format.
+
+v23 lowers the evaluator task instead, because the pilot tests
+latent cache readability and agent count, not packing skill:
+solve(n) returns exactly n distinct points (x, y) inside the
+unit square, scored by the minimum pairwise distance (n=1
+scores 1.0). A short grid construction is correct. Generation
+returns to the v19 no-think base: empty-think prefill, indented
+code prefill, 256-token budget, first-block extraction, 8
+sampled candidates temperature 0.8. Agent focuses are unchanged
+(generic refinement aspects), so only the task changes. If the
+floor is valid and validity/score falls with agent count, that
+is the first lawful latent-accumulation verdict, stated with
+its numbers.
+
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
 """
@@ -174,16 +193,31 @@ from avenia_swarm.focuses import agent_prompts, focuses_for  # noqa: E402
 from avenia_swarm.novelty import select_novel  # noqa: E402
 
 PROBLEM = (
-    "Write a Python function solve(n) that returns a packing of n equal "
-    "circles in a unit square maximizing the sum of radii. The evaluator "
-    "checks that circles lie inside the square and do not overlap, and "
-    "scores the sum of radii."
+    "Write a Python function solve(n) that returns exactly n distinct "
+    "points (x, y) inside the unit square (0 <= x <= 1, 0 <= y <= 1), "
+    "spread as evenly as possible. The evaluator checks the count, "
+    "that every point lies inside the square, and that no two points "
+    "coincide, and scores the minimum pairwise distance between "
+    "points (n=1 scores 1.0). It tests n=1, 5, 10, 20."
 )
 PARENT = (
     "Current best program:\n```python\n"
-    "def solve(n):\n    return [(0.5, 0.5, 0.5)] * n\n```\n"
-    "Evaluator feedback: score 0.5, circles overlap for n > 1.\n"
+    "def solve(n):\n    return [(0.5, 0.5)] * n\n```\n"
+    "Evaluator feedback: invalid, points coincide, minimum "
+    "pairwise distance 0.\n"
 )
+TASK_CONTRACT = {
+    "task": "distinct points in unit square, maximize minimum "
+            "pairwise distance",
+    "contract": "solve(n) returns exactly n distinct (x, y) "
+                "points with 0 <= x <= 1 and 0 <= y <= 1",
+    "score": "minimum pairwise distance; n=1 scores 1.0",
+    "tested_n": [1, 5, 10, 20],
+    "reference_construction": "ceil(sqrt(n)) x ceil(sqrt(n)) "
+                              "grid cell centers, first n points",
+    "focus_change": "none: generic refinement aspect focuses "
+                    "unchanged, only the evaluator task changed",
+}
 SECRET = "7319"
 WRONG_SECRET = "4820"
 PROBE_TAIL = (
@@ -945,6 +979,98 @@ def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
             "score_n10": scores.get("10")}
 
 
+def evaluate_points(source: str, ns=(1, 5, 10, 20)) -> dict:
+    """v23 deterministic evaluator, recorded as data.
+
+    solve(n) must return exactly n distinct (x, y) points inside
+    the unit square; score is the minimum pairwise distance
+    (n=1 scores 1.0). Any failure is reported, never raised."""
+    import math
+
+    namespace: dict = {}
+    try:
+        exec(compile(source, "<summarizer>", "exec"), namespace)
+        solve = namespace["solve"]
+    except Exception as exc:  # noqa: BLE001
+        return {"valid": False, "stage": "load",
+                "error": f"{type(exc).__name__}: {exc}"}
+    scores = {}
+    for n in ns:
+        try:
+            points = [(float(x), float(y)) for x, y in solve(n)]
+        except Exception as exc:  # noqa: BLE001
+            return {"valid": False, "stage": f"solve({n})",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "scores": scores}
+        if len(points) != n:
+            return {"valid": False, "stage": f"solve({n})",
+                    "error": f"returned {len(points)} points",
+                    "scores": scores}
+        for x, y in points:
+            if not (math.isfinite(x) and math.isfinite(y)) \
+                    or x < -1e-9 or x > 1 + 1e-9 \
+                    or y < -1e-9 or y > 1 + 1e-9:
+                return {"valid": False, "stage": f"solve({n})",
+                        "error": "point outside unit square",
+                        "scores": scores}
+        if n == 1:
+            scores[str(n)] = 1.0
+            continue
+        min_dist = min(
+            math.hypot(x1 - x2, y1 - y2)
+            for (x1, y1), (x2, y2) in itertools.combinations(points, 2))
+        if min_dist <= 1e-9:
+            return {"valid": False, "stage": f"solve({n})",
+                    "error": "points coincide", "scores": scores}
+        scores[str(n)] = min_dist
+    return {"valid": True, "scores": scores,
+            "score_n10": scores.get("10")}
+
+
+def interpret_easy_task_curve(floor: dict, points: dict,
+                              prompt_only: dict) -> dict:
+    """v23 verdict: sampling-curve logic on the easier task. A
+    valid floor plus falling validity is the first lawful
+    latent-accumulation verdict, stated with its numbers."""
+    out = interpret_sampling_curve(floor, points, prompt_only)
+    out["task_contract"] = TASK_CONTRACT
+    out["floor_valid_easy_task"] = out["floor_valid_sampled"]
+    counts = sorted(points)
+    rates = out["valid_rate_by_count"]
+    prompt_rate = None
+    if prompt_only.get("candidates_total"):
+        prompt_rate = (prompt_only.get("candidates_valid", 0)
+                       / prompt_only["candidates_total"])
+    out["prompt_only_12_valid_rate"] = prompt_rate
+    if not out["floor_valid_sampled"]:
+        out["verdict"] = (
+            "floor_invalid_even_easy_task: no-cache floor wrote "
+            f"0/{floor.get('candidates_total')} valid programs "
+            "even on the grid-points task; generation path "
+            "itself is broken, curve not readable")
+        out["remedy"] = ("inspect floor programs; the task is "
+                         "no longer the suspect")
+    elif out["valid_rate_falls_with_latent_load"]:
+        out["latent_load_implicated"] = bool(
+            prompt_rate is not None
+            and rates[str(counts[-1])] < prompt_rate)
+        out["verdict"] = (
+            "floor_valid_curve_declines: floor "
+            f"{floor.get('candidates_valid')}/"
+            f"{floor.get('candidates_total')} valid, valid rate "
+            + ", ".join(f"{n} agents {rates[str(n)]:.3f}"
+                        for n in counts)
+            + f", prompt-only 12 rate {prompt_rate}; first "
+            "lawful latent-accumulation reading")
+        out["remedy"] = ("cap agents per summarizer where the "
+                         "rate breaks, cut steps as count grows, "
+                         "or hierarchical summarizers")
+    out["caveat"] = ("8 candidates/point, temperature 0.8, "
+                     "easier grid-points task, no-think base; "
+                     "rates measured, not universal")
+    return out
+
+
 def novelty_metrics(agents, agent_focus, focuses) -> dict:
     """Recorded as data only in v10; novelty is not a gate."""
     out = {}
@@ -978,7 +1104,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v22-bounded-think",
+    results: dict = {"version": "v23-easier-evaluator-task",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -1033,60 +1159,37 @@ def main() -> int:
     )
 
     def run_sampled_point(subset):
-        """8 sampled candidates, two stages each: bounded think
-        (<=256 tokens), then forced </think> + code fence with
-        the same agent cache inserted, code budget 256.
-        Evaluator picks the best candidate."""
+        """8 sampled candidates, v19 no-think base: empty-think
+        prefill, indented code prefill, 256-token budget,
+        first-block extraction. Evaluator picks the best."""
         candidates = []
         cache_tokens = None
         total_seconds = 0.0
         for seed in SAMPLE_SEEDS:
-            think_out = engine.run_summarizer(
+            out = engine.run_summarizer(
                 PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-                max_new_tokens=THINK_BUDGET_TOKENS, seed=seed,
+                max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=seed,
                 temperature=SAMPLE_TEMPERATURE,
-                no_think=False,
-                assistant_prefill=THINK_OPEN_PREFILL,
+                no_think=True,
+                assistant_prefill=CODE_PREFILL,
             )
-            think = parse_think_stage(think_out.text,
-                                      think_out.new_tokens)
-            code_out = engine.run_summarizer(
-                PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-                max_new_tokens=CODE_BUDGET_TOKENS, seed=seed,
-                temperature=SAMPLE_TEMPERATURE,
-                no_think=False,
-                assistant_prefill=bounded_think_prefill(
-                    think["think_text"]),
-            )
-            block = extract_code_block(CODE_PREFILL, code_out.text,
-                                       code_out.new_tokens,
-                                       budget=CODE_BUDGET_TOKENS)
+            block = extract_code_block(CODE_PREFILL, out.text,
+                                       out.new_tokens)
             program = block["program"]
-            cache_tokens = code_out.cache_tokens
-            seconds = think_out.seconds + code_out.seconds
-            total_seconds += seconds
+            cache_tokens = out.cache_tokens
+            total_seconds += out.seconds
             candidates.append({
                 "seed": seed,
                 "temperature": SAMPLE_TEMPERATURE,
-                "think_tokens": think["think_tokens"],
-                "think_token_budget": THINK_BUDGET_TOKENS,
-                "think_closed_naturally":
-                    think["think_closed_naturally"],
-                "think_forced_close": think["think_forced_close"],
-                "think_hit_budget": think["think_hit_budget"],
-                "think_chars": think["think_chars"],
-                "think_head": think["think_head"],
-                "code_tokens": code_out.new_tokens,
-                "code_token_budget": CODE_BUDGET_TOKENS,
-                "new_tokens": (think_out.new_tokens
-                               + code_out.new_tokens),
+                "new_tokens": out.new_tokens,
+                "token_budget": SOLVE_MAX_NEW_TOKENS,
                 "stopped_by": block["stopped_by"],
                 "fence_emitted": block["fence_emitted"],
-                "seconds": seconds,
+                "seconds": out.seconds,
                 "quality": code_continuation_quality(program),
                 "program": program,
                 "program_head": program[:2000],
-                "evaluator": evaluate_packing(program),
+                "evaluator": evaluate_points(program),
             })
         summary = summarize_candidates(candidates)
         summary.update({
@@ -1101,20 +1204,7 @@ def main() -> int:
             "sampling": {"candidates": SAMPLE_CANDIDATES,
                          "temperature": SAMPLE_TEMPERATURE,
                          "seeds": list(SAMPLE_SEEDS)},
-            "bounded_think": {
-                "think_budget_tokens": THINK_BUDGET_TOKENS,
-                "code_budget_tokens": CODE_BUDGET_TOKENS,
-                "method": ("stage 1 think capped, stage 2 "
-                           "replays think text as prefill with "
-                           "forced </think> + code fence; same "
-                           "agent cache both stages"),
-                "think_closed_naturally_count": sum(
-                    1 for c in candidates
-                    if c["think_closed_naturally"]),
-                "think_forced_close_count": sum(
-                    1 for c in candidates
-                    if c["think_forced_close"]),
-            },
+            "generation": "no_think_v19_base",
         })
         return summary
 
@@ -1123,7 +1213,7 @@ def main() -> int:
     results["gates"]["summarizer_sanity"] = {
         "pass": bool(floor["candidates_valid"] > 0),
         "prefill": CODE_PREFILL,
-        "thinking_allowed": "bounded_256_then_forced_code",
+        "thinking_allowed": "no_think_v19_base",
         **floor,
     }
 
@@ -1146,7 +1236,7 @@ def main() -> int:
 
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    interpretation = interpret_bounded_think_curve(floor, points, prompt_only)
+    interpretation = interpret_easy_task_curve(floor, points, prompt_only)
     results["gates"]["agent_count_curve"] = {
         "pass": bool(
             len(points) == len(counts)
@@ -1160,7 +1250,8 @@ def main() -> int:
         "floor_no_cache": floor,
         "points": {f"agents_{n}": points[n] for n in counts},
         "prompt_only_12": prompt_only,
-        "baseline_naive_evaluator": evaluate_packing(naive_source),
+        "baseline_naive_evaluator": evaluate_points(naive_source),
+        "task_contract": TASK_CONTRACT,
         "interpretation": interpretation,
     }
 
