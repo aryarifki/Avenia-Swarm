@@ -339,3 +339,62 @@ class TestIndentedPrefillV18(unittest.TestCase):
         self.assertTrue(out["curve_readable_as_latent_accumulation"])
         self.assertIn("readable", out["curve_reading"])
         self.assertEqual(out["last_valid_agents"], 3)
+
+
+class TestSamplingV19(unittest.TestCase):
+    def _cand(self, seed, valid, scores=None, stage=None):
+        ev = {"valid": valid}
+        if scores is not None:
+            ev["scores"] = scores
+        if stage:
+            ev["stage"] = stage
+        return {"seed": seed, "evaluator": ev,
+                "program_head": f"prog{seed}",
+                "stopped_by": "fence", "new_tokens": 100}
+
+    def test_best_valid_highest_score(self):
+        cands = [self._cand(0, False, stage="load"),
+                 self._cand(1, True, {"1": 0.5, "5": 1.0}),
+                 self._cand(2, True, {"1": 0.5, "5": 1.2})]
+        best = pilot.select_best_candidate(cands)
+        self.assertEqual(best["seed"], 2)
+        summary = pilot.summarize_candidates(cands)
+        self.assertEqual(summary["candidates_valid"], 2)
+        self.assertEqual(summary["candidates_total"], 3)
+        self.assertEqual(summary["best_seed"], 2)
+
+    def test_best_invalid_deepest_stage(self):
+        cands = [self._cand(0, False, stage="load"),
+                 self._cand(1, False, {"1": 0.5}, stage="solve(5)")]
+        self.assertEqual(pilot.select_best_candidate(cands)["seed"], 1)
+
+    def test_floor_invalid_even_sampled(self):
+        floor = {"candidates_valid": 0, "candidates_total": 8}
+        points = {n: {"candidates_valid": 0, "candidates_total": 8,
+                      "valid_rate": 0.0,
+                      "total_latent_positions": 20 * n,
+                      "best_evaluator": {"valid": False}}
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_sampling_curve(
+            floor, points, {"candidates_valid": 0,
+                            "candidates_total": 8})
+        self.assertIn("floor_invalid_even_sampled", out["verdict"])
+        self.assertFalse(out["curve_readable_as_latent_accumulation"])
+
+    def test_valid_up_to_count_sampled(self):
+        floor = {"candidates_valid": 5, "candidates_total": 8}
+        points = {}
+        for n, valid in ((1, 6), (3, 3), (6, 0), (12, 0)):
+            points[n] = {"candidates_valid": valid,
+                         "candidates_total": 8,
+                         "valid_rate": valid / 8,
+                         "total_latent_positions": 20 * n,
+                         "best_evaluator": {"valid": valid > 0,
+                                            "scores": {"10": 2.0}}}
+        out = pilot.interpret_sampling_curve(
+            floor, points, {"candidates_valid": 4,
+                            "candidates_total": 8})
+        self.assertEqual(out["last_count_with_valid_candidate"], 3)
+        self.assertTrue(out["valid_rate_falls_with_latent_load"])
+        self.assertTrue(out["latent_load_implicated"])
+        self.assertTrue(out["curve_readable_as_latent_accumulation"])

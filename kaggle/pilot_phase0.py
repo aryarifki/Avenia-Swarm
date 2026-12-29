@@ -1,4 +1,4 @@
-"""Phase 0 pilot v18: indented code prefill, agent-count curve rerun.
+"""Phase 0 pilot v19: sampling candidates, evaluator picks best.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -76,6 +76,24 @@ brake stays (256 tokens, short program, first-block extraction,
 stopped_by recorded). The no-cache sanity floor is judged first;
 the curve is read as latent accumulation only if the floor is
 evaluator-valid, and the interpretation says so explicitly.
+
+v18 result: the indented prefill fixed syntax (floor and 1 agent
+wrote syntactically legal programs, stopped at the fence), but the
+floor failed semantically (6 circles for n=5), 3 agents
+degenerated, 6/12 broke syntax, prompt-only head was sane. One
+greedy shot is exhausted.
+
+v19 samples instead: 8 candidates per point at temperature 0.8
+(top-p from config, seeds 0-7 recorded), same v18 format brake,
+evaluator judges every candidate (validity, scores n=1/5/10/20)
+and picks the best. Points: no-cache floor, curve 1/3/6/12 cap
+20 nested subsets, 12 prompt-only comparator, all sampled the
+same way. Per point: valid count of 8, best score, winning
+program head. Interpretation states whether the floor is valid
+under sampling, the last count with a valid candidate, and
+whether valid rate / best score falls with total latent
+positions; if the floor stays invalid even sampled, that verdict
+is stated plainly.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -484,6 +502,119 @@ def interpret_agent_curve_v18(points: dict, prompt_only_valid: bool,
     return out
 
 
+SAMPLE_CANDIDATES = 8
+SAMPLE_TEMPERATURE = 0.8
+SAMPLE_SEEDS = tuple(range(SAMPLE_CANDIDATES))
+
+
+def _candidate_rank(candidate: dict) -> tuple:
+    """Rank: valid first, then total evaluator score, then how
+    far an invalid program got (load < solve(1) < ... < solve(20)),
+    then partial scores. Higher is better."""
+    ev = candidate.get("evaluator", {})
+    scores = ev.get("scores", {}) or {}
+    total = float(sum(scores.values()))
+    stage = str(ev.get("stage", ""))
+    depth = {"load": 0, "solve(1)": 1, "solve(5)": 2,
+             "solve(10)": 3, "solve(20)": 4}.get(stage, 5 if ev.get("valid") else 0)
+    return (bool(ev.get("valid")), total, depth)
+
+
+def select_best_candidate(candidates: list[dict]) -> dict:
+    """Evaluator's pick: highest rank, earliest seed on ties."""
+    best = None
+    for cand in candidates:
+        if best is None or _candidate_rank(cand) > _candidate_rank(best):
+            best = cand
+    return best
+
+
+def summarize_candidates(candidates: list[dict]) -> dict:
+    best = select_best_candidate(candidates)
+    valid = [c for c in candidates if c.get("evaluator", {}).get("valid")]
+    return {
+        "candidates_total": len(candidates),
+        "candidates_valid": len(valid),
+        "valid_rate": (len(valid) / len(candidates)) if candidates else 0.0,
+        "best_seed": best.get("seed") if best else None,
+        "best_evaluator": best.get("evaluator") if best else None,
+        "best_program_head": best.get("program_head") if best else None,
+        "best_stopped_by": best.get("stopped_by") if best else None,
+        "best_new_tokens": best.get("new_tokens") if best else None,
+        "candidates": candidates,
+    }
+
+
+def interpret_sampling_curve(floor: dict, points: dict,
+                             prompt_only: dict) -> dict:
+    """v19 verdict. floor/points/prompt_only carry candidates_valid,
+    candidates_total, best_evaluator; points keyed by agent count
+    with total_latent_positions."""
+    floor_valid = floor.get("candidates_valid", 0) > 0
+    counts = sorted(points)
+    with_valid = [n for n in counts
+                  if points[n].get("candidates_valid", 0) > 0]
+    last_valid = max(with_valid) if with_valid else None
+    rates = {str(n): points[n].get("valid_rate") for n in counts}
+    best_scores = {
+        str(n): (points[n].get("best_evaluator") or {}).get("scores")
+        for n in counts}
+    rate_falls = bool(
+        counts and rates[str(counts[0])] is not None
+        and rates[str(counts[-1])] is not None
+        and rates[str(counts[-1])] < rates[str(counts[0])])
+    if not floor_valid:
+        verdict = ("floor_invalid_even_sampled: no-cache floor wrote "
+                   f"0/{floor.get('candidates_total')} valid programs "
+                   "under sampling; model/format path still broken, "
+                   "curve not readable as latent accumulation")
+        remedy = ("fix model/format (stronger model, repair loop, "
+                  "or different decoding) until the sampled floor "
+                  "is valid, then rerun")
+    elif last_valid is None:
+        verdict = ("floor_valid_curve_invalid: sampled floor valid "
+                   "but no agent count produced a valid candidate; "
+                   "agent cache load breaks generation immediately")
+        remedy = ("cap agents per summarizer below 1 is impossible; "
+                  "reduce latent steps per agent or repair loop")
+    elif last_valid == counts[-1]:
+        verdict = (f"all_counts_have_valid: sampled candidates valid "
+                   f"up to {last_valid} agents; evaluator selection "
+                   "rescues the curve")
+        remedy = "scale agents/steps, then iterate evolution rounds"
+    else:
+        verdict = (f"valid_up_to_{last_valid}_agents_sampled: valid "
+                   f"candidates up to {last_valid} agents, none "
+                   "beyond; latent load implicated under sampling")
+        remedy = ("cap agents per summarizer at last valid count, "
+                  "cut steps as count grows, or hierarchical "
+                  "summarizers; evaluator selection per round")
+    return {
+        "verdict": verdict,
+        "floor_valid_sampled": bool(floor_valid),
+        "floor_valid_count": floor.get("candidates_valid"),
+        "floor_candidates_total": floor.get("candidates_total"),
+        "last_count_with_valid_candidate": last_valid,
+        "valid_rate_by_count": rates,
+        "best_scores_by_count": best_scores,
+        "valid_rate_falls_with_latent_load": rate_falls,
+        "total_latent_positions_by_count": {
+            str(n): points[n].get("total_latent_positions")
+            for n in counts},
+        "prompt_only_12_valid_count": prompt_only.get("candidates_valid"),
+        "prompt_only_12_candidates_total": prompt_only.get("candidates_total"),
+        "curve_readable_as_latent_accumulation": bool(floor_valid),
+        "latent_load_implicated": bool(
+            floor_valid and last_valid is not None
+            and last_valid < counts[-1]
+            and prompt_only.get("candidates_valid", 0) > 0),
+        "remedy": remedy,
+        "caveat": ("8 candidates/point, temperature 0.8, one problem; "
+                   "rates are measured, not universal"),
+    }
+
+
+
 def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
     """Deterministic circle-packing evaluator, recorded as data.
 
@@ -564,7 +695,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v18-indented-prefill",
+    results: dict = {"version": "v19-sampling-evaluator-pick",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -616,106 +747,92 @@ def main() -> int:
         "comments. Reply with only the code in one python block "
         "and close the fence immediately after the function."
     )
-    sanity = engine.run_summarizer(
-        PROBLEM, [], sanity_tail, SwarmType.REFINEMENT,
-        max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=0, no_think=True,
-        assistant_prefill=CODE_PREFILL,
-    )
-    sanity_block = extract_code_block(
-        CODE_PREFILL, sanity.text, sanity.new_tokens)
-    sanity_quality = code_continuation_quality(sanity_block["program"])
-    sanity_evaluator = evaluate_packing(sanity_block["program"])
-    results["gates"]["summarizer_sanity"] = {
-        **sanity_quality,
-        "prefill": CODE_PREFILL,
-        "new_tokens": sanity.new_tokens,
-        "token_budget": SOLVE_MAX_NEW_TOKENS,
-        "stopped_by": sanity_block["stopped_by"],
-        "fence_emitted": sanity_block["fence_emitted"],
-        "program_head": sanity_block["program"][:2000],
-        "evaluator": sanity_evaluator,
-        "output_head": sanity.text[:500],
-    }
 
-    # Agent-count curve at the measured safe cap: the same 12
-    # focus agents rerun at CAP_STEPS latent steps, nested
-    # round-robin subsets 1/3/6/12 concatenated into one
-    # summarizer writing solve. Each point is judged by program
-    # validity under the packing evaluator, not continuation
-    # quality alone (v15 passed quality with an invalid program).
-    cap_agents = [engine.run_agent(text, latent_steps=CAP_STEPS)
-                  for text in agent_texts]
-    order = nested_subset_order(agent_focus)
-    counts = [n for n in AGENT_CURVE_COUNTS if n <= len(cap_agents)]
-
-    def run_point(label, subset):
-        out = engine.run_summarizer(
-            PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-            max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=0,
-            no_think=True, assistant_prefill=CODE_PREFILL,
-        )
-        block = extract_code_block(
-            CODE_PREFILL, out.text, out.new_tokens)
-        program = block["program"]
-        return {
+    def run_sampled_point(subset):
+        """8 sampled candidates (temperature 0.8, seeds 0-7) for
+        one summarizer point; evaluator judges each, best picked."""
+        candidates = []
+        cache_tokens = None
+        total_seconds = 0.0
+        for seed in SAMPLE_SEEDS:
+            out = engine.run_summarizer(
+                PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
+                max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=seed,
+                temperature=SAMPLE_TEMPERATURE,
+                no_think=True, assistant_prefill=CODE_PREFILL,
+            )
+            block = extract_code_block(
+                CODE_PREFILL, out.text, out.new_tokens)
+            program = block["program"]
+            cache_tokens = out.cache_tokens
+            total_seconds += out.seconds
+            candidates.append({
+                "seed": seed,
+                "temperature": SAMPLE_TEMPERATURE,
+                "new_tokens": out.new_tokens,
+                "token_budget": SOLVE_MAX_NEW_TOKENS,
+                "stopped_by": block["stopped_by"],
+                "fence_emitted": block["fence_emitted"],
+                "seconds": out.seconds,
+                "quality": code_continuation_quality(program),
+                "program_head": program[:2000],
+                "evaluator": evaluate_packing(program),
+            })
+        summary = summarize_candidates(candidates)
+        summary.update({
             "agents": len(subset),
             "total_agent_cache_tokens": int(sum(
                 a.cache[0][0].shape[2] for a in subset)),
             "total_latent_positions": int(sum(
                 a.cache[0][0].shape[2] - a.prompt_tokens
                 for a in subset)),
-            "summarizer_cache_tokens": out.cache_tokens,
-            "new_tokens": out.new_tokens,
-            "token_budget": SOLVE_MAX_NEW_TOKENS,
-            "stopped_by": block["stopped_by"],
-            "fence_emitted": block["fence_emitted"],
-            "seconds": out.seconds,
-            "quality": code_continuation_quality(program),
-            "program_head": program[:2000],
-            "evaluator": evaluate_packing(program),
-        }
+            "summarizer_cache_tokens": cache_tokens,
+            "seconds_total": total_seconds,
+            "sampling": {"candidates": SAMPLE_CANDIDATES,
+                         "temperature": SAMPLE_TEMPERATURE,
+                         "seeds": list(SAMPLE_SEEDS)},
+        })
+        return summary
 
+    # Floor: no agent cache, sampled the same way as every point.
+    floor = run_sampled_point([])
+    results["gates"]["summarizer_sanity"] = {
+        "pass": bool(floor["candidates_valid"] > 0),
+        "prefill": CODE_PREFILL,
+        **floor,
+    }
+
+    # Agent-count curve at cap 20, nested subsets as v16-v18,
+    # each point sampled; evaluator picks the best candidate.
+    cap_agents = [engine.run_agent(text, latent_steps=CAP_STEPS)
+                  for text in agent_texts]
+    order = nested_subset_order(agent_focus)
+    counts = [n for n in AGENT_CURVE_COUNTS if n <= len(cap_agents)]
     points = {}
     for n in counts:
         idx = order[:n]
-        point = run_point(f"agents_{n}", [cap_agents[i] for i in idx])
+        point = run_sampled_point([cap_agents[i] for i in idx])
         point["agent_indices"] = idx
         point["focuses"] = [str(agent_focus[i]) for i in idx]
         points[n] = point
 
-    # Comparator: all 12 agents prompt-only, caches cut back to
-    # the prompt segment, separating agent-count load from
-    # latent-position load.
-    prompt_only = run_point(
-        "agents_12_prompt_only",
+    prompt_only = run_sampled_point(
         [slice_agent_cache(a, a.prompt_tokens) for a in cap_agents])
 
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    curve_points = {
-        n: {"valid": bool(pt["evaluator"].get("valid")),
-            "total_latent_positions": pt["total_latent_positions"]}
-        for n, pt in points.items()
-    }
-    interpretation = interpret_agent_curve_v18(
-        curve_points,
-        prompt_only_valid=bool(prompt_only["evaluator"].get("valid")),
-        sanity_valid=bool(sanity_evaluator.get("valid")),
-    )
+    interpretation = interpret_sampling_curve(floor, points, prompt_only)
     results["gates"]["agent_count_curve"] = {
-        # The curve is a measurement: the gate proves it was taken
-        # honestly (sanity floor and every point recorded with an
-        # evaluator verdict). Whether the floor or any point is
-        # valid is the result, in interpretation.
         "pass": bool(
-            "valid" in sanity_evaluator
-            and len(points) == len(counts)
-            and all("valid" in pt["evaluator"]
+            len(points) == len(counts)
+            and all(pt["candidates_total"] == SAMPLE_CANDIDATES
                     for pt in points.values())
-            and "valid" in prompt_only["evaluator"]
+            and floor["candidates_total"] == SAMPLE_CANDIDATES
+            and prompt_only["candidates_total"] == SAMPLE_CANDIDATES
         ),
         "cap_steps": CAP_STEPS,
         "subset_order": order,
+        "floor_no_cache": floor,
         "points": {f"agents_{n}": points[n] for n in counts},
         "prompt_only_12": prompt_only,
         "baseline_naive_evaluator": evaluate_packing(naive_source),
