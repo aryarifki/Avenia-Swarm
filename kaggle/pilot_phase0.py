@@ -1,4 +1,4 @@
-"""Phase 0 pilot v21: evaluator repair loop on the v19 base.
+"""Phase 0 pilot v22: bounded think, then forced code.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -122,6 +122,20 @@ round records the incoming error, outgoing validity and scores;
 repair always restarts from the best-so-far program. Only the best
 initial candidate is repaired (GPU time), stated in the JSON.
 Verdict states plainly if the floor stays invalid after repair.
+
+v21 result: floor stayed invalid after 4 repair rounds
+(floor_invalid_even_repaired); no round improved on the initial
+best. Three floor remedies measured failed: sampling, free think,
+single-chain repair.
+
+v22 bounds the think instead: stage 1 generates at most 256
+think tokens (assistant prefill opens <think>), stage 2 replays
+that think text as assistant prefill with a forced </think> and
+the indented code-fence prefill, code budget 256. The same agent
+cache is inserted in both stages. Sampling 8 candidates
+temperature 0.8 seeds 0-7, floor / curve 1/3/6/12 cap 20 /
+prompt-only 12 as before. Verdict states plainly if the floor
+stays 0/8 even with bounded think.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -822,6 +836,68 @@ def interpret_repair_curve(floor: dict, points: dict,
     }
 
 
+THINK_BUDGET_TOKENS = 256
+CODE_BUDGET_TOKENS = 256
+THINK_OPEN_PREFILL = "<think>\n"
+
+
+def parse_think_stage(text: str, new_tokens: int,
+                      budget: int = THINK_BUDGET_TOKENS) -> dict:
+    """v22 stage 1: think text generated under a hard token cap.
+    Anything after a natural </think> is discarded; stage 2
+    always forces the close and the code fence, so code is
+    written in stage 2 whatever stage 1 did."""
+    closed = "</think>" in text
+    think = text.split("</think>", 1)[0] if closed else text
+    think = think.replace("<think>", "", 1)
+    return {
+        "think_text": think.strip(),
+        "think_closed_naturally": bool(closed),
+        "think_forced_close": not closed,
+        "think_tokens": int(new_tokens),
+        "think_token_budget": int(budget),
+        "think_hit_budget": bool(new_tokens >= budget),
+        "think_chars": len(think.strip()),
+        "think_head": think.strip()[:1000],
+    }
+
+
+def bounded_think_prefill(think_text: str) -> str:
+    """v22 stage 2 assistant prefill: replay the bounded think,
+    force its close, then the indented code fence, so decoding
+    must write the function body."""
+    clean = think_text.replace("</think>", "").replace(
+        "<think>", "").strip()
+    return f"<think>\n{clean}\n</think>\n\n{CODE_PREFILL}"
+
+
+def interpret_bounded_think_curve(floor: dict, points: dict,
+                                  prompt_only: dict) -> dict:
+    """v22 verdict: sampling-curve logic, floor judged under
+    bounded think + forced code; 0/8 floor stated plainly."""
+    out = interpret_sampling_curve(floor, points, prompt_only)
+    out["bounded_think"] = True
+    out["think_budget_tokens"] = THINK_BUDGET_TOKENS
+    out["code_budget_tokens"] = CODE_BUDGET_TOKENS
+    out["floor_valid_bounded_think"] = out["floor_valid_sampled"]
+    if not out["floor_valid_sampled"]:
+        out["verdict"] = (
+            "floor_invalid_even_bounded_think: no-cache floor "
+            f"wrote 0/{floor.get('candidates_total')} valid "
+            "programs with think capped at "
+            f"{THINK_BUDGET_TOKENS} tokens then forced code; "
+            "curve not readable as latent accumulation")
+        out["remedy"] = ("stronger model, easier evaluator task, "
+                         "or different decoding until the "
+                         "bounded-think floor is valid, then "
+                         "rerun the curve")
+    out["caveat"] = ("8 candidates/point, temperature 0.8, "
+                     "think capped 256 tokens then forced code "
+                     "256 tokens, one problem; rates are "
+                     "measured, not universal")
+    return out
+
+
 def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
     """Deterministic circle-packing evaluator, recorded as data.
 
@@ -902,7 +978,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v21-repair-loop",
+    results: dict = {"version": "v22-bounded-think",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -949,92 +1025,70 @@ def main() -> int:
     # plan. The gate judges the continuation, not the prefilled
     # signature.
     sanity_tail = (
-        f"{PARENT}\nWrite an improved complete program. "
+        f"{PARENT}\nThink briefly (at most about 150 words), "
+        "then write an improved complete program. "
         "Keep the program short: at most 30 lines, no "
         "docstring, no comments, and close the fence "
         "immediately after the function."
     )
 
     def run_sampled_point(subset):
-        """8 sampled candidates (temperature 0.8, seeds 0-7) on
-        the v19 no-think base, evaluator picks the best, then up
-        to REPAIR_ROUNDS repair rounds from that best candidate
-        with exact evaluator feedback after the same agent
-        cache. Only the best initial candidate is repaired."""
+        """8 sampled candidates, two stages each: bounded think
+        (<=256 tokens), then forced </think> + code fence with
+        the same agent cache inserted, code budget 256.
+        Evaluator picks the best candidate."""
         candidates = []
         cache_tokens = None
         total_seconds = 0.0
         for seed in SAMPLE_SEEDS:
-            out = engine.run_summarizer(
+            think_out = engine.run_summarizer(
                 PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-                max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=seed,
+                max_new_tokens=THINK_BUDGET_TOKENS, seed=seed,
                 temperature=SAMPLE_TEMPERATURE,
-                no_think=True, assistant_prefill=CODE_PREFILL,
+                no_think=False,
+                assistant_prefill=THINK_OPEN_PREFILL,
             )
-            block = extract_code_block(CODE_PREFILL, out.text,
-                                       out.new_tokens)
+            think = parse_think_stage(think_out.text,
+                                      think_out.new_tokens)
+            code_out = engine.run_summarizer(
+                PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
+                max_new_tokens=CODE_BUDGET_TOKENS, seed=seed,
+                temperature=SAMPLE_TEMPERATURE,
+                no_think=False,
+                assistant_prefill=bounded_think_prefill(
+                    think["think_text"]),
+            )
+            block = extract_code_block(CODE_PREFILL, code_out.text,
+                                       code_out.new_tokens,
+                                       budget=CODE_BUDGET_TOKENS)
             program = block["program"]
-            cache_tokens = out.cache_tokens
-            total_seconds += out.seconds
+            cache_tokens = code_out.cache_tokens
+            seconds = think_out.seconds + code_out.seconds
+            total_seconds += seconds
             candidates.append({
                 "seed": seed,
                 "temperature": SAMPLE_TEMPERATURE,
-                "new_tokens": out.new_tokens,
-                "token_budget": SOLVE_MAX_NEW_TOKENS,
+                "think_tokens": think["think_tokens"],
+                "think_token_budget": THINK_BUDGET_TOKENS,
+                "think_closed_naturally":
+                    think["think_closed_naturally"],
+                "think_forced_close": think["think_forced_close"],
+                "think_hit_budget": think["think_hit_budget"],
+                "think_chars": think["think_chars"],
+                "think_head": think["think_head"],
+                "code_tokens": code_out.new_tokens,
+                "code_token_budget": CODE_BUDGET_TOKENS,
+                "new_tokens": (think_out.new_tokens
+                               + code_out.new_tokens),
                 "stopped_by": block["stopped_by"],
                 "fence_emitted": block["fence_emitted"],
-                "seconds": out.seconds,
+                "seconds": seconds,
                 "quality": code_continuation_quality(program),
                 "program": program,
                 "program_head": program[:2000],
                 "evaluator": evaluate_packing(program),
             })
         summary = summarize_candidates(candidates)
-        best = select_best_candidate(candidates)
-        repair_rounds = []
-        current_program = best["program"]
-        current_evaluator = best["evaluator"]
-        rounds_used = 0 if current_evaluator.get("valid") else None
-        for round_no in range(1, REPAIR_ROUNDS + 1):
-            if current_evaluator.get("valid"):
-                break
-            feedback = repair_feedback(current_program,
-                                       current_evaluator)
-            out = engine.run_summarizer(
-                PROBLEM, subset, feedback, SwarmType.REFINEMENT,
-                max_new_tokens=SOLVE_MAX_NEW_TOKENS,
-                seed=REPAIR_SEED_BASE + round_no,
-                temperature=SAMPLE_TEMPERATURE,
-                no_think=True, assistant_prefill=CODE_PREFILL,
-            )
-            block = extract_code_block(CODE_PREFILL, out.text,
-                                       out.new_tokens)
-            program = block["program"]
-            evaluator = evaluate_packing(program)
-            total_seconds += out.seconds
-            improved = _candidate_rank(
-                {"evaluator": evaluator}) > _candidate_rank(
-                {"evaluator": current_evaluator})
-            repair_rounds.append({
-                "round": round_no,
-                "seed": REPAIR_SEED_BASE + round_no,
-                "feedback_stage_in": current_evaluator.get("stage"),
-                "feedback_error_in": current_evaluator.get("error"),
-                "feedback_scores_in": current_evaluator.get("scores"),
-                "new_tokens": out.new_tokens,
-                "stopped_by": block["stopped_by"],
-                "seconds": out.seconds,
-                "improved_over_best_so_far": bool(improved),
-                "program": program,
-                "program_head": program[:2000],
-                "evaluator": evaluator,
-            })
-            if improved or evaluator.get("valid"):
-                current_program = program
-                current_evaluator = evaluator
-            if current_evaluator.get("valid"):
-                rounds_used = round_no
-                break
         summary.update({
             "agents": len(subset),
             "total_agent_cache_tokens": int(sum(
@@ -1047,26 +1101,29 @@ def main() -> int:
             "sampling": {"candidates": SAMPLE_CANDIDATES,
                          "temperature": SAMPLE_TEMPERATURE,
                          "seeds": list(SAMPLE_SEEDS)},
-            "repair": {
-                "repaired_candidates": 1,
-                "max_rounds": REPAIR_ROUNDS,
-                "choice": ("only the best initial candidate is "
-                           "repaired (GPU time)"),
-                "rounds": repair_rounds,
+            "bounded_think": {
+                "think_budget_tokens": THINK_BUDGET_TOKENS,
+                "code_budget_tokens": CODE_BUDGET_TOKENS,
+                "method": ("stage 1 think capped, stage 2 "
+                           "replays think text as prefill with "
+                           "forced </think> + code fence; same "
+                           "agent cache both stages"),
+                "think_closed_naturally_count": sum(
+                    1 for c in candidates
+                    if c["think_closed_naturally"]),
+                "think_forced_close_count": sum(
+                    1 for c in candidates
+                    if c["think_forced_close"]),
             },
-            "repair_valid": bool(current_evaluator.get("valid")),
-            "repair_rounds_used": rounds_used,
-            "final_evaluator": current_evaluator,
-            "final_program_head": current_program[:2000],
         })
         return summary
 
     # Floor: no agent cache, sampled the same way as every point.
     floor = run_sampled_point([])
     results["gates"]["summarizer_sanity"] = {
-        "pass": bool(floor["repair_valid"]),
+        "pass": bool(floor["candidates_valid"] > 0),
         "prefill": CODE_PREFILL,
-        "thinking_allowed": False,
+        "thinking_allowed": "bounded_256_then_forced_code",
         **floor,
     }
 
@@ -1089,7 +1146,7 @@ def main() -> int:
 
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    interpretation = interpret_repair_curve(floor, points, prompt_only)
+    interpretation = interpret_bounded_think_curve(floor, points, prompt_only)
     results["gates"]["agent_count_curve"] = {
         "pass": bool(
             len(points) == len(counts)

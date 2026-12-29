@@ -505,3 +505,60 @@ class TestRepairV21(unittest.TestCase):
         self.assertEqual(out["repair_rounds_by_count"]["3"], 3)
         self.assertTrue(out["latent_load_implicated"])
         self.assertTrue(out["curve_readable_as_latent_accumulation"])
+
+
+class TestBoundedThinkV22(unittest.TestCase):
+    def test_unclosed_think_forced_close(self):
+        think = pilot.parse_think_stage("grid idea, keep going", 256)
+        self.assertFalse(think["think_closed_naturally"])
+        self.assertTrue(think["think_forced_close"])
+        self.assertTrue(think["think_hit_budget"])
+        prefill = pilot.bounded_think_prefill(think["think_text"])
+        self.assertTrue(prefill.startswith("<think>\ngrid idea"))
+        self.assertIn("\n</think>\n\n```python\ndef solve(n):\n    ",
+                      prefill)
+
+    def test_natural_close_discards_tail(self):
+        think = pilot.parse_think_stage(
+            "plan</think>```python\njunk", 40)
+        self.assertTrue(think["think_closed_naturally"])
+        self.assertFalse(think["think_forced_close"])
+        self.assertEqual(think["think_text"], "plan")
+        self.assertNotIn("junk",
+                         pilot.bounded_think_prefill(
+                             think["think_text"]))
+
+    def test_prefill_strips_nested_tags(self):
+        prefill = pilot.bounded_think_prefill(
+            "<think>sneaky</think>more")
+        self.assertEqual(prefill.count("</think>"), 1)
+        self.assertTrue(prefill.endswith(pilot.CODE_PREFILL))
+
+    def _points(self, valids):
+        return {n: {"candidates_valid": v, "candidates_total": 8,
+                    "valid_rate": v / 8,
+                    "total_latent_positions": 20 * n,
+                    "best_evaluator": {"valid": v > 0}}
+                for n, v in valids.items()}
+
+    def test_floor_invalid_even_bounded_think(self):
+        floor = {"candidates_valid": 0, "candidates_total": 8}
+        out = pilot.interpret_bounded_think_curve(
+            floor, self._points({1: 0, 3: 0, 6: 0, 12: 0}),
+            {"candidates_valid": 0, "candidates_total": 8})
+        self.assertIn("floor_invalid_even_bounded_think",
+                      out["verdict"])
+        self.assertFalse(out["floor_valid_bounded_think"])
+        self.assertFalse(
+            out["curve_readable_as_latent_accumulation"])
+        self.assertEqual(out["think_budget_tokens"], 256)
+
+    def test_floor_valid_bounded_think_curve_readable(self):
+        floor = {"candidates_valid": 3, "candidates_total": 8}
+        out = pilot.interpret_bounded_think_curve(
+            floor, self._points({1: 4, 3: 1, 6: 0, 12: 0}),
+            {"candidates_valid": 2, "candidates_total": 8})
+        self.assertTrue(out["floor_valid_bounded_think"])
+        self.assertEqual(out["last_count_with_valid_candidate"], 3)
+        self.assertTrue(out["latent_load_implicated"])
+        self.assertTrue(out["valid_rate_falls_with_latent_load"])
