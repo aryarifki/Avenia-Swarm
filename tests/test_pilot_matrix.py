@@ -398,3 +398,57 @@ class TestSamplingV19(unittest.TestCase):
         self.assertTrue(out["valid_rate_falls_with_latent_load"])
         self.assertTrue(out["latent_load_implicated"])
         self.assertTrue(out["curve_readable_as_latent_accumulation"])
+
+
+class TestThinkingV20(unittest.TestCase):
+    def test_extract_code_after_think(self):
+        text = ("<think>grid works</think>\n```python\n"
+                "def solve(n):\n    return [(0.5, 0.5, 0.5)]\n```\n")
+        out = pilot.extract_think_code(text, 120)
+        self.assertTrue(out["think_closed"])
+        self.assertEqual(out["stopped_by"], "fence")
+        self.assertIn("def solve(n):", out["program"])
+        self.assertNotIn("grid works", out["program"])
+
+    def test_think_unclosed_token_limit(self):
+        out = pilot.extract_think_code("<think>still going", 1024)
+        self.assertFalse(out["think_closed"])
+        self.assertEqual(out["stopped_by"], "think_unclosed_token_limit")
+        self.assertEqual(out["program"], "")
+
+    def test_code_without_fence_after_think(self):
+        text = "</think>\ndef solve(n):\n    return []\n"
+        out = pilot.extract_think_code(text, 50)
+        self.assertIn("def solve(n):", out["program"])
+        self.assertEqual(out["stopped_by"], "ended_without_fence")
+
+    def test_floor_invalid_even_with_think(self):
+        floor = {"candidates_valid": 0, "candidates_total": 8}
+        points = {n: {"candidates_valid": 0, "candidates_total": 8,
+                      "valid_rate": 0.0,
+                      "total_latent_positions": 20 * n,
+                      "best_evaluator": {"valid": False}}
+                  for n in (1, 3, 6, 12)}
+        out = pilot.interpret_thinking_curve(
+            floor, points, {"candidates_valid": 0,
+                            "candidates_total": 8})
+        self.assertIn("floor_invalid_even_with_think", out["verdict"])
+        self.assertFalse(out["floor_valid_with_think"])
+        self.assertFalse(out["curve_readable_as_latent_accumulation"])
+
+    def test_floor_valid_with_think_curve_readable(self):
+        floor = {"candidates_valid": 4, "candidates_total": 8}
+        points = {}
+        for n, valid in ((1, 5), (3, 2), (6, 0), (12, 0)):
+            points[n] = {"candidates_valid": valid,
+                         "candidates_total": 8,
+                         "valid_rate": valid / 8,
+                         "total_latent_positions": 20 * n,
+                         "best_evaluator": {"valid": valid > 0,
+                                            "scores": {"10": 2.0}}}
+        out = pilot.interpret_thinking_curve(
+            floor, points, {"candidates_valid": 3,
+                            "candidates_total": 8})
+        self.assertTrue(out["floor_valid_with_think"])
+        self.assertEqual(out["last_count_with_valid_candidate"], 3)
+        self.assertTrue(out["latent_load_implicated"])

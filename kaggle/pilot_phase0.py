@@ -1,4 +1,4 @@
-"""Phase 0 pilot v19: sampling candidates, evaluator picks best.
+"""Phase 0 pilot v20: thinking allowed, sampling, evaluator picks.
 
 Run as a Kaggle batch kernel (GPU, internet on for the model download)
 or directly:
@@ -94,6 +94,18 @@ under sampling, the last count with a valid candidate, and
 whether valid rate / best score falls with total latent
 positions; if the floor stays invalid even sampled, that verdict
 is stated plainly.
+
+v19 result: floor 0/8 valid even sampled; 6/8 syntactically legal,
+failing semantically at solve(5). The empty-think prefill since
+v11 forces no-think on a reasoning model.
+
+v20 removes that muzzle: no empty-think prefill, no code prefill,
+the model's natural think block is allowed, budget raised to
+1024 tokens for think + code, first code block after </think>
+extracted for the evaluator, think/total tokens and stopped_by
+recorded. Sampling 8 candidates temperature 0.8 seeds 0-7 as
+v19; points floor, curve 1/3/6/12 cap 20, 12 prompt-only.
+Verdict states plainly if the floor stays 0/8 even with think.
 
 Results are written as JSON and printed; a failed gate is recorded as
 failed, never silently retried into a pass.
@@ -541,6 +553,7 @@ def summarize_candidates(candidates: list[dict]) -> dict:
         "best_program_head": best.get("program_head") if best else None,
         "best_stopped_by": best.get("stopped_by") if best else None,
         "best_new_tokens": best.get("new_tokens") if best else None,
+        "best_think_tokens": best.get("think_tokens") if best else None,
         "candidates": candidates,
     }
 
@@ -613,6 +626,78 @@ def interpret_sampling_curve(floor: dict, points: dict,
                    "rates are measured, not universal"),
     }
 
+
+THINK_MAX_NEW_TOKENS = 1024
+
+
+def extract_think_code(continuation: str, new_tokens: int,
+                       budget: int = THINK_MAX_NEW_TOKENS) -> dict:
+    """v20: split natural think block from the answer, extract the
+    first code block after </think> for the evaluator."""
+    think_closed = "</think>" in continuation
+    if think_closed:
+        think_text, answer = continuation.split("</think>", 1)
+        think_text = think_text.replace("<think>", "", 1)
+    else:
+        think_text, answer = continuation, ""
+    program = ""
+    fence_emitted = False
+    stopped_by = None
+    if think_closed:
+        start = answer.find("```")
+        if start != -1:
+            rest = answer[start + 3:]
+            if rest.startswith("python"):
+                rest = rest[len("python"):]
+            end = rest.find("```")
+            if end != -1:
+                program = rest[:end]
+                fence_emitted = True
+                stopped_by = "fence"
+            else:
+                program = rest
+        else:
+            program = answer
+        if stopped_by is None:
+            stopped_by = ("token_limit" if new_tokens >= budget
+                          else "ended_without_fence")
+    else:
+        stopped_by = ("think_unclosed_token_limit"
+                      if new_tokens >= budget else "think_unclosed")
+    return {
+        "program": program.strip() + "\n" if program.strip() else "",
+        "think_present": "<think>" in continuation or think_closed,
+        "think_closed": think_closed,
+        "think_chars": len(think_text.strip()),
+        "think_head": think_text.strip()[:1000],
+        "stopped_by": stopped_by,
+        "fence_emitted": fence_emitted,
+        "new_tokens": int(new_tokens),
+        "token_budget": int(budget),
+    }
+
+
+def interpret_thinking_curve(floor: dict, points: dict,
+                             prompt_only: dict) -> dict:
+    """v20 verdict: sampling-curve logic, floor judged with think
+    allowed; 0/8 floor stated plainly."""
+    out = interpret_sampling_curve(floor, points, prompt_only)
+    out["thinking_allowed"] = True
+    out["floor_valid_with_think"] = out["floor_valid_sampled"]
+    if not out["floor_valid_sampled"]:
+        out["verdict"] = (
+            "floor_invalid_even_with_think: no-cache floor wrote "
+            f"0/{floor.get('candidates_total')} valid programs "
+            "with thinking allowed and sampling; curve not "
+            "readable as latent accumulation")
+        out["remedy"] = ("repair loop with evaluator feedback, "
+                         "stronger model, or different decoding "
+                         "until the thinking floor is valid, then "
+                         "rerun the curve")
+    out["caveat"] = ("8 candidates/point, temperature 0.8, "
+                     "thinking allowed, 1024-token budget, one "
+                     "problem; rates are measured, not universal")
+    return out
 
 
 def evaluate_packing(source: str, ns=(1, 5, 10, 20)) -> dict:
@@ -695,7 +780,7 @@ def main() -> int:
 
     from avenia_swarm.engine import LatentEngine
 
-    results: dict = {"version": "v19-sampling-evaluator-pick",
+    results: dict = {"version": "v20-thinking-allowed",
                      "gates": {}, "measurements": {}}
     if not torch.cuda.is_available():
         results["gates"]["gpu"] = {"pass": False, "reason": "no CUDA device"}
@@ -743,9 +828,11 @@ def main() -> int:
     # signature.
     sanity_tail = (
         f"{PARENT}\nWrite an improved complete program. "
-        "Keep it short: at most 30 lines, no docstring, no "
-        "comments. Reply with only the code in one python block "
-        "and close the fence immediately after the function."
+        "Think first about a correct packing construction, then "
+        "reply with the code in one python block. Keep the "
+        "program short: at most 30 lines, no docstring, no "
+        "comments, and close the fence immediately after the "
+        "function."
     )
 
     def run_sampled_point(subset):
@@ -757,12 +844,14 @@ def main() -> int:
         for seed in SAMPLE_SEEDS:
             out = engine.run_summarizer(
                 PROBLEM, subset, sanity_tail, SwarmType.REFINEMENT,
-                max_new_tokens=SOLVE_MAX_NEW_TOKENS, seed=seed,
+                max_new_tokens=THINK_MAX_NEW_TOKENS, seed=seed,
                 temperature=SAMPLE_TEMPERATURE,
-                no_think=True, assistant_prefill=CODE_PREFILL,
+                no_think=False, assistant_prefill="",
             )
-            block = extract_code_block(
-                CODE_PREFILL, out.text, out.new_tokens)
+            block = extract_think_code(out.text, out.new_tokens)
+            think_tokens = len(engine.tokenizer(
+                out.text.split("</think>", 1)[0]).input_ids) \
+                if block["think_present"] else 0
             program = block["program"]
             cache_tokens = out.cache_tokens
             total_seconds += out.seconds
@@ -770,7 +859,12 @@ def main() -> int:
                 "seed": seed,
                 "temperature": SAMPLE_TEMPERATURE,
                 "new_tokens": out.new_tokens,
-                "token_budget": SOLVE_MAX_NEW_TOKENS,
+                "token_budget": THINK_MAX_NEW_TOKENS,
+                "think_tokens": think_tokens,
+                "think_present": block["think_present"],
+                "think_closed": block["think_closed"],
+                "think_chars": block["think_chars"],
+                "think_head": block["think_head"],
                 "stopped_by": block["stopped_by"],
                 "fence_emitted": block["fence_emitted"],
                 "seconds": out.seconds,
@@ -798,7 +892,8 @@ def main() -> int:
     floor = run_sampled_point([])
     results["gates"]["summarizer_sanity"] = {
         "pass": bool(floor["candidates_valid"] > 0),
-        "prefill": CODE_PREFILL,
+        "prefill": "",
+        "thinking_allowed": True,
         **floor,
     }
 
@@ -821,7 +916,7 @@ def main() -> int:
 
     naive_source = extract_program(
         "```python\n", PARENT.split("```python\n", 1)[1])
-    interpretation = interpret_sampling_curve(floor, points, prompt_only)
+    interpretation = interpret_thinking_curve(floor, points, prompt_only)
     results["gates"]["agent_count_curve"] = {
         "pass": bool(
             len(points) == len(counts)
